@@ -32,7 +32,7 @@ describe("create / join / approve", () => {
 
   it("join is case-insensitive and shows a pending request to the host only", () => {
     const { code } = m.createRoom("H", "Hosty");
-    expect(m.requestJoin("G", code.toLowerCase(), "<b>Gus</b>")).toEqual({ ok: true, code });
+    expect(m.requestJoin("G", code.toLowerCase(), "<b>Gus</b>")).toEqual({ ok: true, code, game: "tictactoe" });
     const room = m.getRoom(code)!;
     expect(m.viewFor(room, "host").pendingRequest?.name).toBe("Gus");
     expect(room.status).toBe("waiting"); // game does not start until accepted
@@ -396,5 +396,131 @@ describe("ludo rooms", () => {
     m.disconnect("H");
     const r = m.resume("H2", code, token);
     expect(r.ok && r.view.ludo?.phase).toBe("move");
+  });
+});
+
+describe("dino race rooms", () => {
+  beforeEach(() => {
+    m = new RoomManager({ now: () => t, notify: (n) => notices.push(n), makeSeed: () => 1234 });
+  });
+  function startDino() {
+    const { code } = m.createRoom("H", "Hosty", "dino");
+    m.requestJoin("G", code, "Guesty");
+    m.decide("H", true);
+    return code;
+  }
+  const countStates = () => notices.filter((n) => n.type === "state").length;
+
+  it("starts in a countdown with both runners at 0 and the same seed for both", () => {
+    const code = startDino();
+    const hv = m.viewFor(m.getRoom(code)!, "host");
+    const gv = m.viewFor(m.getRoom(code)!, "guest");
+    expect(hv.gameType).toBe("dino");
+    expect(hv.dino).toMatchObject({ seed: 1234, phase: "countdown" });
+    expect(hv.dino!.players.X.x).toBe(0);
+    expect(gv.dino!.seed).toBe(hv.dino!.seed);
+    expect(hv.ludo).toBeNull();
+  });
+
+  it("ticks produce lightweight snapshots; GO and the finish send full state", () => {
+    const code = startDino();
+    notices.length = 0;
+    m.tick(0.5);
+    expect(notices.at(-1)).toEqual({ type: "tick", code });
+    const before = countStates();
+    m.tick(3.2); // countdown ends -> full state once
+    expect(countStates()).toBe(before + 1);
+    expect(m.getRoom(code)!.dino.phase).toBe("running");
+    m.tick(0.5);
+    expect(notices.at(-1)).toEqual({ type: "tick", code });
+  });
+
+  it("inputs move the right runner; unrelated sockets are ignored", () => {
+    const code = startDino();
+    m.tick(4); // start the race
+    m.dinoJump("G");
+    m.tick(0.2);
+    const v = m.viewFor(m.getRoom(code)!, "host");
+    expect(v.dino!.players.O.y).toBeGreaterThan(0);
+    expect(v.dino!.players.X.y).toBe(0);
+    m.dinoJump("stranger");
+    m.dinoDuck("H", true);
+    expect(m.getRoom(code)!.dino.players.X.duck).toBe(true);
+  });
+
+  it("pauses while a player is disconnected and resumes when they return", () => {
+    const code = startDino();
+    m.tick(4);
+    const token = m.getRoom(code)!.guest!.token;
+    m.disconnect("G");
+    const x = m.getRoom(code)!.dino.players.X.x;
+    m.tick(1);
+    expect(m.getRoom(code)!.dino.players.X.x).toBe(x);
+    m.resume("G2", code, token);
+    m.tick(0.5);
+    expect(m.getRoom(code)!.dino.players.X.x).toBeGreaterThan(x);
+  });
+
+  it("finishing scores the winner, ends the race, and rematch starts a fresh countdown", () => {
+    const code = startDino();
+    m.tick(4);
+    const room = m.getRoom(code)!;
+    room.dino.course = []; room.dino.boxes = []; // clear the way
+    room.dino.players.O.x = 19_990;
+    m.tick(0.1);
+    const v = m.viewFor(room, "host");
+    expect(v.status).toBe("finished");
+    expect(v.winner).toBe("O");
+    expect(v.score.O).toBe(1);
+    m.dinoJump("H"); // ignored after the race
+    m.rematch("H"); m.rematch("G");
+    const v2 = m.viewFor(room, "host");
+    expect(v2.status).toBe("playing");
+    expect(v2.dino).toMatchObject({ phase: "countdown" });
+    expect(v2.dino!.players.O.x).toBe(0);
+    expect(v2.score.O).toBe(1);
+  });
+
+  it("dice/board actions are refused in a dino room", () => {
+    startDino();
+    expect(m.roll("H")).toMatchObject({ ok: false });
+    expect(m.move("H", 0)).toMatchObject({ ok: false });
+    expect(m.pick("H", 0)).toMatchObject({ ok: false });
+  });
+
+  it("ticking doesn't affect other game types", () => {
+    const { code } = m.createRoom("A", "a");
+    m.requestJoin("B", code, "b"); m.decide("A", true);
+    notices.length = 0;
+    m.tick(1);
+    expect(notices).toHaveLength(0);
+  });
+});
+
+describe("peek: joiner learns the host's game from the code", () => {
+  it("reports the game type, host name and whether the room is full", () => {
+    const dino = m.createRoom("A", "Alice", "dino").code;
+    const ludo = m.createRoom("B", "Bob", "ludo").code;
+    const ttt = m.createRoom("C", "Cy").code;
+    expect(m.peek(dino)).toEqual({ ok: true, game: "dino", hostName: "Alice", full: false });
+    expect(m.peek(ludo.toLowerCase())).toEqual({ ok: true, game: "ludo", hostName: "Bob", full: false }); // case-insensitive
+    expect(m.peek(ttt)).toMatchObject({ game: "tictactoe" });
+    m.requestJoin("G", dino, "G"); m.decide("A", true);
+    expect(m.peek(dino)).toMatchObject({ full: true });
+  });
+  it("unknown or malformed codes are 'not found'", () => {
+    expect(m.peek("ZZZZZZ")).toMatchObject({ ok: false, error: "ROOM_NOT_FOUND" });
+    expect(m.peek("nope")).toMatchObject({ ok: false, error: "ROOM_NOT_FOUND" });
+    expect(m.peek(undefined)).toMatchObject({ ok: false, error: "ROOM_NOT_FOUND" });
+  });
+  it("has no side effects: no pending request, no seat taken", () => {
+    const { code } = m.createRoom("A", "Alice", "snakes");
+    m.peek(code); m.peek(code);
+    expect(m.getRoom(code)!.pending).toBeNull();
+    expect(m.getRoom(code)!.guest).toBeNull();
+  });
+  it("the join request also tells the joiner the game straight away", () => {
+    const { code } = m.createRoom("A", "Alice", "ludo");
+    expect(m.requestJoin("G", code, "G")).toEqual({ ok: true, code, game: "ludo" });
   });
 });

@@ -10,7 +10,7 @@ function view(ludo: Partial<LudoView> = {}, turn: "X" | "O" = "X"): RoomView {
     you: { mark: "X", name: "Me", isHost: true },
     opponent: { name: "Them", connected: true, graceEndsAt: null },
     board: Array(9).fill(null), turn, winner: null, winLine: null,
-    score: { X: 0, O: 0, draws: 0 }, rematch: { you: false, opponent: false }, snl: null, pendingRequest: null,
+    score: { X: 0, O: 0, draws: 0 }, rematch: { you: false, opponent: false }, snl: null, dino: null, pendingRequest: null,
     ludo: { tokens: { X: [-1, -1, -1, -1], O: [-1, -1, -1, -1] }, phase: "roll", die: null, legal: [], lastEvent: null, ...ludo },
   };
 }

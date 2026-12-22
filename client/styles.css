@@ -231,3 +231,49 @@ button.danger { color: var(--danger); }
 .token-picks { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
 .token-picks button { display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.2; padding: 6px; }
 .token-picks small { font-weight: 500; opacity: 0.85; }
+
+/* Dino Race */
+.dino-wrap { width: 100%; }
+.dino-canvas { display: block; width: 100%; aspect-ratio: 720 / 380; border-radius: 12px; background: var(--card); border: 1px solid var(--border); touch-action: none; user-select: none; -webkit-user-select: none; }
+.dino-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.dino-btn { min-height: 72px; font-size: 1.1rem; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.dino-hint { grid-column: 1 / -1; }
+.seg-group { grid-template-columns: repeat(2, 1fr); } /* 4 games: 2x2 */
+
+/* ---- Dino Race: wide layout, big track, fullscreen, touch controls ---- */
+.card.wide { max-width: min(1100px, 100%); }
+.dino-stage { position: relative; display: flex; flex-direction: column; gap: 10px; }
+.dino-canvas {
+  /* as wide as the card allows, but never taller than the screen can show */
+  width: min(100%, calc((100dvh - 250px) * 800 / 424)); aspect-ratio: 800 / 424; margin: 0 auto;
+}
+.dino-wrap { display: flex; justify-content: center; }
+.dino-controls { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 10px; }
+.dino-btn small { display: block; font-weight: 500; opacity: 0.8; font-size: 0.7rem; }
+.dino-btn.item.ready { border-color: #f59f00; background: color-mix(in srgb, #f59f00 22%, var(--card)); animation: throb-btn 0.8s ease-in-out infinite; }
+@keyframes throb-btn { 50% { transform: scale(1.04); } }
+.dino-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dino-meta .dino-hint { text-align: left; flex: 1; }
+.fs-btn { min-height: 40px; flex: none; }
+.rotate-hint { display: none; text-align: center; color: var(--muted); font-size: 0.9rem; }
+@media (orientation: portrait) and (max-width: 700px) { .rotate-hint { display: block; } .dino-canvas { width: 100%; } }
+
+/* Phones held sideways / fullscreen on small screens: track fills the screen, controls float over the corners */
+@media (orientation: landscape) and (max-height: 560px) {
+  #app { padding: 6px; }
+  .card.wide { padding: 8px; gap: 6px; max-width: 100%; }
+  .card.wide .players, .card.wide .scoreboard, .dino-hint, .rotate-hint, h2 { display: none; }
+  .card.wide .status { font-size: 0.95rem; }
+  .dino-canvas { width: min(100%, calc((100dvh - 90px) * 800 / 424)); }
+  .dino-controls { position: absolute; left: 6px; right: 6px; bottom: 6px; display: flex; justify-content: space-between; align-items: flex-end; pointer-events: none; }
+  .dino-controls .dino-btn { pointer-events: auto; min-height: 64px; min-width: 96px; opacity: 0.82; backdrop-filter: blur(2px); }
+  .dino-controls .jump { min-width: 130px; min-height: 76px; }
+  .dino-controls .item { margin: 0 8px 0 auto; }
+  .dino-meta { position: absolute; top: 4px; right: 4px; }
+}
+html:fullscreen body { overflow: hidden; }
+
+/* Locked game picker (joiner sees the host's choice) */
+.seg:disabled { opacity: 0.45; cursor: default; }
+.seg.selected:disabled { opacity: 1; }
+.peek-banner { text-align: center; font-weight: 700; padding: 8px 10px; border-radius: 12px; background: color-mix(in srgb, var(--primary) 14%, transparent); border: 1px solid color-mix(in srgb, var(--primary) 40%, transparent); }

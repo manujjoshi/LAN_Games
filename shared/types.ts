@@ -5,7 +5,7 @@ export type Cell = Mark | null;
 /** 9 cells, row-major: index = row * 3 + col */
 export type Board = Cell[];
 
-export type GameType = "tictactoe" | "snakes" | "ludo";
+export type GameType = "tictactoe" | "snakes" | "ludo" | "dino";
 
 export type RoomStatus = "waiting" | "playing" | "finished";
 
@@ -51,6 +51,31 @@ export interface LudoView {
   lastEvent: LudoEventView | null;
 }
 
+export interface DinoPlayerView {
+  x: number; // distance run (world units)
+  y: number; // height above ground
+  vy: number;
+  speed: number; // base speed (ramps up with clean running)
+  vx: number; // actual speed this instant (turbo / mud / stun applied) — used by clients to smooth motion
+  duck: boolean;
+  stun: number; // seconds left frozen after a crash
+  ghost: number; // seconds left invulnerable/blinking
+  hits: number; // crashes so far
+  item: "turbo" | "sabotage" | null; // held item (use with the item key/button)
+  boost: number; // seconds of turbo left
+  drops: Array<{ x: number; w: number; h: number }>; // cacti the opponent dropped in this runner's lane
+  taken: number[]; // indices of item boxes this runner already picked up
+}
+
+/** Dino Race snapshot. The obstacle course is rebuilt from `seed` (see shared/dino.ts). */
+export interface DinoView {
+  seed: number;
+  phase: "countdown" | "running" | "done";
+  countdown: number;
+  time: number;
+  players: Record<Mark, DinoPlayerView>;
+}
+
 export interface PendingRequestView {
   name: string;
   expiresAt: number; // epoch ms
@@ -75,6 +100,8 @@ export interface RoomView {
   snl: { pos: Record<Mark, number>; lastRoll: SnlRollView | null } | null;
   /** Ludo state; null for other games. */
   ludo: LudoView | null;
+  /** Dino Race state; null for other games. */
+  dino: DinoView | null;
   /** Only present for the host while a join request is waiting for a decision */
   pendingRequest: PendingRequestView | null;
 }

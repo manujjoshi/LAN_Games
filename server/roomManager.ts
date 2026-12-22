@@ -6,6 +6,7 @@ import type { Ack, ErrorCode, GameType, Mark, RoomStatus, RoomView, Score } from
 import type { JoinOutcome } from "../shared/events";
 import { applyMove, newGame, type GameState } from "./game";
 import { applyRoll, newSnl, type SnlState } from "./snakes";
+import { dinoView, newDino, pressJump, setDuck, stepDino, useItem, type DinoState } from "./dino";
 import { applyPick as ludoPick, applyRoll as ludoRoll, newLudo, type LudoState } from "./ludo";
 import { generateCode, generateToken, normalizeCode, sanitizeName } from "./helpers";
 
@@ -37,6 +38,7 @@ export interface Room {
   game: GameState; // tic-tac-toe state (unused for snakes)
   snl: SnlState; // snakes & ladders state
   ludo: LudoState; // ludo state
+  dino: DinoState; // dino race state
   firstMover: Mark;
   score: Score;
   rematchVotes: Set<"host" | "guest">;
@@ -46,6 +48,7 @@ export interface Room {
 /** What the manager asks the transport layer to deliver. */
 export type Notice =
   | { type: "state"; code: string } // push fresh RoomView to every connected seat
+  | { type: "tick"; code: string } // dino race: push a lightweight real-time snapshot
   | { type: "outcome"; socketId: string; outcome: JoinOutcome }
   | { type: "gone"; socketId: string } // opponent left / timed out; room is closed
   | { type: "evict"; socketId: string }; // room closed for inactivity
@@ -59,6 +62,8 @@ export interface RoomManagerOptions {
   makeCode?: () => string;
   /** Returns 1-6. Injectable so tests can force dice rolls. */
   rollDie?: () => number;
+  /** Seed for a new dino course. Injectable for tests. */
+  makeSeed?: () => number;
 }
 
 export class RoomManager {
@@ -69,12 +74,14 @@ export class RoomManager {
   private notify: (n: Notice) => void;
   private makeCode: () => string;
   private rollDie: () => number;
+  private makeSeed: () => number;
 
   constructor(opts: RoomManagerOptions = {}) {
     this.now = opts.now ?? Date.now;
     this.notify = opts.notify ?? (() => {});
     this.makeCode = opts.makeCode ?? generateCode;
     this.rollDie = opts.rollDie ?? (() => randomInt(1, 7));
+    this.makeSeed = opts.makeSeed ?? (() => randomInt(1, 2 ** 31 - 1));
   }
 
   // ---------- creation / joining ----------
@@ -87,7 +94,7 @@ export class RoomManager {
     const t = this.now();
     const room: Room = {
       code,
-      gameType: gameType === "snakes" || gameType === "ludo" ? gameType : "tictactoe",
+      gameType: gameType === "snakes" || gameType === "ludo" || gameType === "dino" ? gameType : "tictactoe",
       status: "waiting",
       host: { token, name: sanitizeName(name, "Host"), mark: "X", socketId, disconnectedAt: null },
       guest: null,
@@ -95,6 +102,7 @@ export class RoomManager {
       game: newGame("X"),
       snl: newSnl("X"),
       ludo: newLudo("X"),
+      dino: newDino(this.makeSeed()),
       firstMover: "X",
       score: { X: 0, O: 0, draws: 0 },
       rematchVotes: new Set(),
@@ -105,8 +113,16 @@ export class RoomManager {
     return { code, token };
   }
 
+  /** Which game is this code for? (No side effects; the handler rate-limits it like a join attempt.) */
+  peek(rawCode: unknown): Ack<{ game: GameType; hostName: string; full: boolean }> {
+    const code = normalizeCode(rawCode);
+    const room = code ? this.rooms.get(code) : undefined;
+    if (!room) return fail("ROOM_NOT_FOUND", "No game found with that code.");
+    return { ok: true, game: room.gameType, hostName: room.host.name, full: !!room.guest };
+  }
+
   /** Guest asks to join. Host must still approve. */
-  requestJoin(socketId: string, rawCode: unknown, name: unknown): Ack<{ code: string }> {
+  requestJoin(socketId: string, rawCode: unknown, name: unknown): Ack<{ code: string; game: GameType }> {
     const code = normalizeCode(rawCode);
     const room = code ? this.rooms.get(code) : undefined;
     if (!code || !room) return fail("ROOM_NOT_FOUND", "No game found with that code.");
@@ -121,7 +137,7 @@ export class RoomManager {
     };
     this.touch(room);
     this.notify({ type: "state", code });
-    return { ok: true, code };
+    return { ok: true, code, game: room.gameType };
   }
 
   /** Host accepts or declines the pending request. */
@@ -183,7 +199,7 @@ export class RoomManager {
     const loc = this.bySocket.get(socketId);
     const room = loc && this.rooms.get(loc.code);
     if (!loc || !room) return fail("NOT_IN_ROOM", "You are not in a game.");
-    if (room.gameType === "tictactoe") return fail("INVALID_REQUEST", "This game doesn't use dice.");
+    if (room.gameType !== "snakes" && room.gameType !== "ludo") return fail("INVALID_REQUEST", "This game doesn't use dice.");
     if (room.status !== "playing") return fail(room.status === "finished" ? "GAME_OVER" : "GAME_NOT_STARTED", "The game is not in progress.");
 
     const mark = room[loc.role]!.mark;
@@ -228,6 +244,55 @@ export class RoomManager {
     }
     this.touch(room);
     this.notify({ type: "state", code: room.code });
+  }
+
+  // ---------- dino race (real time) ----------
+
+  /** Advance every running dino race by dt seconds. Call ~30x per second. */
+  tick(dt: number) {
+    for (const room of this.rooms.values()) {
+      if (room.gameType !== "dino" || room.status !== "playing") continue;
+      // Pause while either player is disconnected so nobody loses a race to a Wi-Fi blip.
+      if (!room.host.socketId || !room.guest?.socketId) continue;
+      const before = room.dino.phase;
+      stepDino(room.dino, dt);
+      this.touch(room);
+      if (room.dino.phase === "done") {
+        room.status = "finished";
+        const w = room.dino.winner;
+        if (w === "draw") room.score.draws++;
+        else if (w) room.score[w]++;
+        this.notify({ type: "state", code: room.code });
+      } else if (room.dino.phase !== before) {
+        this.notify({ type: "state", code: room.code }); // countdown finished: "GO!"
+      } else {
+        this.notify({ type: "tick", code: room.code });
+      }
+    }
+  }
+
+  /** Dino input: jump pressed. Silently ignored if the sender isn't in a running race. */
+  dinoJump(socketId: string) {
+    const room = this.dinoRoomOf(socketId);
+    if (room) pressJump(room.dino, room[this.bySocket.get(socketId)!.role]!.mark);
+  }
+
+  /** Dino input: use the held item (turbo / sabotage). */
+  dinoItem(socketId: string) {
+    const room = this.dinoRoomOf(socketId);
+    if (room) useItem(room.dino, room[this.bySocket.get(socketId)!.role]!.mark);
+  }
+
+  /** Dino input: duck held/released. */
+  dinoDuck(socketId: string, down: boolean) {
+    const room = this.dinoRoomOf(socketId);
+    if (room) setDuck(room.dino, room[this.bySocket.get(socketId)!.role]!.mark, !!down);
+  }
+
+  private dinoRoomOf(socketId: string): Room | undefined {
+    const loc = this.bySocket.get(socketId);
+    const room = loc && this.rooms.get(loc.code);
+    return room && room.gameType === "dino" && room.status === "playing" ? room : undefined;
   }
 
   /** Both players must vote; the first mover alternates each rematch. */
@@ -326,6 +391,12 @@ export class RoomManager {
 
   // ---------- views ----------
 
+  /** Real-time snapshot for the dino race, or null. */
+  dinoSnapshot(code: string) {
+    const room = this.rooms.get(code);
+    return room && room.gameType === "dino" ? dinoView(room.dino) : null;
+  }
+
   getRoom(code: string) {
     return this.rooms.get(code);
   }
@@ -345,11 +416,14 @@ export class RoomManager {
     const other = room[role === "host" ? "guest" : "host"];
     const snakes = room.gameType === "snakes";
     const ludo = room.gameType === "ludo";
+    const dino = room.gameType === "dino";
     const g = snakes
       ? { board: newGame().board, turn: room.snl.turn, winner: room.snl.winner as Mark | "draw" | null, winLine: null }
       : ludo
         ? { board: newGame().board, turn: room.ludo.turn, winner: room.ludo.winner as Mark | "draw" | null, winLine: null }
-        : room.game;
+        : dino
+          ? { board: newGame().board, turn: "X" as Mark, winner: room.dino.winner, winLine: null }
+          : room.game;
     return {
       code: room.code,
       gameType: room.gameType,
@@ -381,6 +455,7 @@ export class RoomManager {
             lastEvent: room.ludo.lastEvent ? { ...room.ludo.lastEvent } : null,
           }
         : null,
+      dino: dino ? dinoView(room.dino) : null,
       pendingRequest:
         role === "host" && room.pending ? { name: room.pending.name, expiresAt: room.pending.expiresAt } : null,
     };
@@ -398,6 +473,7 @@ export class RoomManager {
     room.game = newGame(room.firstMover);
     room.snl = newSnl(room.firstMover);
     room.ludo = newLudo(room.firstMover);
+    room.dino = newDino(this.makeSeed()); // fresh course every race
     room.rematchVotes.clear();
     room.status = "playing";
   }

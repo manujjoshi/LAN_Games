@@ -4,10 +4,13 @@ import { createApp } from "./app";
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0"; // reachable from other devices on the LAN
 
-const addresses = detectLanAddresses();
 // HOST_IP lets you override detection (e.g. when the wrong adapter is picked).
-const best = process.env.HOST_IP || addresses[0]?.address || "localhost";
-const baseUrl = () => `http://${best}:${PORT}`;
+// Detected fresh on every call: DHCP can hand out a new address while the server runs,
+// and join links / QR codes must always point at the current one.
+const bestAddress = () => process.env.HOST_IP || detectLanAddresses()[0]?.address || "localhost";
+const baseUrl = () => `http://${bestAddress()}:${PORT}`;
+const addresses = detectLanAddresses();
+const best = bestAddress();
 
 const { http } = createApp(baseUrl);
 

@@ -16,12 +16,16 @@ export interface Wiring {
   /** Base URL used for join links, e.g. http://192.168.1.23:3000 */
   baseUrl: () => string;
   sweepTimer: NodeJS.Timeout;
+  tickTimer: NodeJS.Timeout;
 }
 
 export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
   const joinPerSocket = new RateLimiter(5, 30_000); // brute-force guard
   const joinPerIp = new RateLimiter(20, 60_000); // survives reconnects (fresh socket ids)
   const createPerIp = new RateLimiter(20, 60_000);
+  const peekPerSocket = new RateLimiter(12, 30_000); // lookups while typing a code; still far too slow to brute-force
+  const peekPerIp = new RateLimiter(40, 60_000);
+  const inputPerSocket = new RateLimiter(40, 1_000); // dino inputs: generous for button mashing, blocks floods
 
   const deliver = (n: Notice) => {
     switch (n.type) {
@@ -31,6 +35,11 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
           if (room) io.to(socketId).emit("game:state", mgr.viewFor(room, role));
         }
         break;
+      case "tick": {
+        const snap = mgr.dinoSnapshot(n.code);
+        if (snap) for (const { socketId } of mgr.seatsOf(n.code)) io.to(socketId).volatile.emit("dino:tick", snap);
+        break;
+      }
       case "outcome":
         io.to(n.socketId).emit("join:outcome", n.outcome);
         break;
@@ -59,6 +68,13 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
       // Every attempt counts, successful or not, so codes can't be enumerated.
       if (!joinPerSocket.allow(socket.id) || !joinPerIp.allow(ip)) return ack(limited);
       ack(mgr.requestJoin(socket.id, p.code, p.name));
+    });
+
+    socket.on("room:peek", (p, ack) => {
+      if (typeof ack !== "function") return;
+      if (!p || typeof p !== "object") return ack(bad);
+      if (!peekPerSocket.allow(socket.id) || !peekPerIp.allow(ip)) return ack(limited);
+      ack(mgr.peek(p.code));
     });
 
     socket.on("room:resume", (p, ack) => {
@@ -91,6 +107,18 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
       if (typeof ack === "function") ack(r);
     });
 
+    socket.on("dino:jump", () => {
+      if (inputPerSocket.allow(socket.id)) mgr.dinoJump(socket.id);
+    });
+
+    socket.on("dino:item", () => {
+      if (inputPerSocket.allow(socket.id)) mgr.dinoItem(socket.id);
+    });
+
+    socket.on("dino:duck", (p) => {
+      if (p && typeof p.down === "boolean" && inputPerSocket.allow(socket.id)) mgr.dinoDuck(socket.id, p.down);
+    });
+
     socket.on("game:rematch", (ack) => {
       const r = mgr.rematch(socket.id);
       if (typeof ack === "function") ack(r);
@@ -98,17 +126,30 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
 
     socket.on("disconnect", () => {
       joinPerSocket.forget(socket.id);
+      peekPerSocket.forget(socket.id);
+      inputPerSocket.forget(socket.id);
       mgr.disconnect(socket.id);
     });
   });
+
+  // Real-time loop for dino races (~30 Hz). dt is measured, not assumed, and capped after stalls.
+  let last = Date.now();
+  const tickTimer = setInterval(() => {
+    const now = Date.now();
+    mgr.tick(Math.min(0.1, (now - last) / 1000));
+    last = now;
+  }, 33);
+  tickTimer.unref();
 
   const sweepTimer = setInterval(() => {
     mgr.sweep();
     joinPerSocket.prune();
     joinPerIp.prune();
+    peekPerSocket.prune();
+    peekPerIp.prune();
     createPerIp.prune();
   }, 2_000);
   sweepTimer.unref();
 
-  return { manager: mgr, baseUrl, sweepTimer };
+  return { manager: mgr, baseUrl, sweepTimer, tickTimer };
 }

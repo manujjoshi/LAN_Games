@@ -1,6 +1,6 @@
 # LAN Multiplayer Games
 
-Two players on the same Wi-Fi / local network play **Tic-Tac-Toe**, **Snakes & Ladders** or **Ludo** in real time from their own devices. No internet, accounts or installs: just a browser.
+Two players on the same Wi-Fi / local network play **Tic-Tac-Toe**, **Snakes & Ladders**, **Ludo** or the real-time **Dino Race** in real time from their own devices. No internet, accounts or installs: just a browser.
 
 ## Requirements
 
@@ -34,8 +34,8 @@ Environment variables: `PORT` (default `3000`) and `HOST_IP` (force the IP addre
 
 ## How to play / share the link
 
-1. **Host:** open the printed URL, optionally type your name, pick **Tic-Tac-Toe**, **Snakes & Ladders** or **Ludo**, press **Create Game**. You get a 6-character code, a join link, a QR code and a **Copy link** button.
-2. **Guest:** scan the QR / open the link (the code is pre-filled), or open the app and type the code. Press **Join**.
+1. **Host:** open the printed URL, optionally type your name, pick a game (**Tic-Tac-Toe**, **Snakes & Ladders**, **Ludo** or **Dino Race**), press **Create Game**. You get a 6-character code, a join link, a QR code and a **Copy link** button.
+2. **Guest:** scan the QR / open the link (the code is pre-filled), or open the app and type the code. As soon as the code is complete the screen **automatically shows and locks the host's game** ("Join Dino Race — hosted by Hana"), so there is nothing to pick. Press **Join**.
 3. **Host** sees "<Name> wants to join" and presses **Accept** or **Decline** (requests expire after 60 s).
 4. The host moves first; the first mover alternates on every rematch. After a game, both players must press **Rematch** to play again. The session score is kept until someone leaves.
 
@@ -57,6 +57,35 @@ If you refresh or lose Wi-Fi, you can return to your seat within **30 seconds** 
 - If only one token can move, the server moves it for you; if there's a choice, tap a pulsing token on the board or one of the "Token N" buttons.
 - First player with all 4 tokens home wins. No "three sixes" rule and no extra turn for captures. Geometry is in `shared/ludo.ts`, rules in `server/ludo.ts`.
 
+### Dino Race rules
+
+Both players run side by side on one screen (you on top) over the **same obstacle course** (same random seed), so it's fair. First to the finish line wins; a progress bar at the top shows both runners. It starts with a 3-2-1 countdown, and a clean race takes about 40 seconds.
+
+**Controls:** Jump = Space / ↑ / W / tap the track / JUMP button · Duck = hold ↓ / S / DUCK button · Use item = E / F / Shift / Enter / ITEM button.
+
+**Hurdles** (they get nastier the further you go; each type appears regularly rather than clumping):
+
+| Hurdle | What to do |
+|---|---|
+| Cactus (single, double, triple) and tall cactus walls | Jump (walls need a proper jump) |
+| Pit (a gap in the ground, 70-105 wide) | Jump across it (you only fall when clearly over the gap) |
+| Overhead beam | Duck under it (a jump hits it) |
+| Birds | Low: jump · mid-height: duck · high: run under |
+| Mud patch | Slows you to half speed unless you jump over it |
+
+**Crashing is a stumble, not game over:** you freeze for ~0.6 s, your speed resets (and any turbo is lost), and you flash invulnerable for a moment. Clean running makes you steadily faster.
+
+**What decides the race — items.** Floating **? boxes** give you **one** item. Ground boxes you simply run through; about half are up high, so **jump near them to grab** (the grab area is generous, anywhere close counts). A "+ ⚡ TURBO!" pop-up confirms the pickup. While you're holding an item, boxes are greyed out and you can't take more: press **E** to use it first. Both players see the same boxes, so it comes down to who grabs, times and dodges better:
+
+- ⚡ **Turbo**: a big speed burst for ~2.4 s.
+- 💣 **Sabotage**: drops two cacti in your **opponent's** lane, ahead of them (red, with a ⚠ sign). It is always placed in a clear stretch, so it is beatable.
+
+You can see which item the other player is holding. If someone disconnects mid-race, the race pauses until they return (30 s grace as usual).
+
+**Big screen:** the track is wide and sized to fit your screen height. Press **⛶ Fullscreen**, or turn your phone sideways: the controls then float over the track corners.
+
+**Under the hood:** the server simulates the race at ~30 ticks/s and streams snapshots; clients draw at 60 fps with smoothing. Inputs are only "jump pressed", "duck held" and "use item". A bot test checks that **every generated course can be finished without a crash** (seeds 1-40). Constants and course generation: `shared/dino.ts`; physics and items: `server/dino.ts`; drawing: `client/dinoRender.ts`.
+
 ## Troubleshooting
 
 - **Firewall prompt (Windows / macOS):** the first run asks to allow Node.js on the network. Choose **Allow** (on Windows tick *Private networks*). If you dismissed it, allow `node` through *Windows Defender Firewall → Allowed apps* or *macOS System Settings → Network → Firewall → Options*.
@@ -72,7 +101,7 @@ If you refresh or lose Wi-Fi, you can return to your seat within **30 seconds** 
 ## Architecture
 
 ```
-server/   (ludo.ts: ludo rules)  index.ts (boot + LAN banner), app.ts (Express + Socket.IO), handlers.ts (events, rate limits),
+server/   (ludo.ts, dino.ts: game rules)  index.ts (boot + LAN banner), app.ts (Express + Socket.IO), handlers.ts (events, rate limits),
           roomManager.ts (rooms, timers, reconnect), game.ts (tic-tac-toe rules), snakes.ts (snakes & ladders rules), helpers.ts (codes, names, limiter, LAN IP)
 client/   plain TypeScript + Vite: main.ts (state + rendering), util.ts, styles.css
 shared/   types.ts, events.ts, snakes.ts (board layout) used by both sides
@@ -90,23 +119,28 @@ Client → Server
 | Event | Payload | Ack / notes |
 |---|---|---|
 | `room:create` | `{ name?, game?: "tictactoe" \| "snakes" }` | `{ ok, code, token, joinUrl, view }` |
-| `room:join` | `{ code, name? }` | `{ ok, code }`; request now waits for host. Errors: `ROOM_NOT_FOUND`, `ROOM_FULL`, `ROOM_BUSY`, `RATE_LIMITED` |
+| `room:join` | `{ code, name? }` | `{ ok, code, game }`; request now waits for host. Errors: `ROOM_NOT_FOUND`, `ROOM_FULL`, `ROOM_BUSY`, `RATE_LIMITED` |
+| `room:peek` | `{ code }` | `{ ok, game, hostName, full }`: which game a code is for, so the joiner's screen can show/lock it. Rate-limited. |
 | `room:resume` | `{ code, token }` | `{ ok, view, joinUrl }`; re-attaches to your seat |
 | `room:leave` | – | Closes the room; opponent gets `opponent:gone` |
 | `join:decide` | `{ accept: boolean }` | Host only |
 | `game:move` | `{ cell: 0-8 }` | `{ ok }` or error (`NOT_YOUR_TURN`, `CELL_TAKEN`, `OUT_OF_RANGE`, `GAME_OVER`, …) |
 | `game:pick` | `{ token: 0-3 }` | Ludo only: choose which token to move after a roll with several options |
 | `game:roll` | – | Snakes & Ladders and Ludo; server rolls the die. Errors: `NOT_YOUR_TURN`, `GAME_OVER`, … |
+| `dino:jump` | – | Dino Race: jump pressed |
+| `dino:duck` | `{ down: boolean }` | Dino Race: duck held / released |
+| `dino:item` | – | Dino Race: use the held item (turbo / sabotage) |
 | `game:rematch` | – | Both players must send it; first mover alternates |
 
 Server → Client
 
 | Event | Payload | Notes |
 |---|---|---|
-| `game:state` | `RoomView` | Full snapshot, pushed on every change (gameType, board, turn, winner, winLine, snakes pawn positions + last roll, ludo tokens / phase / legal moves / last event, score, opponent connection + grace deadline, rematch votes, host-only `pendingRequest`) |
+| `game:state` | `RoomView` | Full snapshot, pushed on every change (gameType, board, turn, winner, winLine, snakes pawn positions + last roll, ludo tokens / phase / legal moves / last event, dino snapshot, score, opponent connection + grace deadline, rematch votes, host-only `pendingRequest`) |
 | `join:outcome` | `{ status: "accepted", token, view }` \| `{ status: "declined" }` \| `{ status: "expired" }` | To the joining guest |
+| `dino:tick` | `DinoView` | Dino Race: real-time snapshot ~30/s (positions, speed, stun, held item, turbo, dropped hazards, taken boxes); the course is rebuilt from `seed` on each client |
 | `opponent:gone` | – | Opponent left, didn't return within 30 s, or room expired |
 
 ## Ideas not built (out of scope)
 
-Chat/emoji reactions, spectators, 4×4 mode, more games, an extra turn on a 6 (snakes), 3-6s rule and 4-player Ludo, play vs. computer, sound effects, room passwords, packaging as a desktop app.
+Chat/emoji reactions, spectators, 4×4 mode, more games, power-ups for the dino race, an extra turn on a 6 (snakes), 3-6s rule and 4-player Ludo, play vs. computer, sound effects, room passwords, packaging as a desktop app.

@@ -6,6 +6,8 @@ import type { Board, GameType, Mark, RoomView } from "../shared/types";
 import { BOARD_SIZE, LADDERS, SNAKES, squareToGrid } from "../shared/snakes";
 import { announce, copyText, h, qrDataUrl, sv } from "./util";
 import { ludoBoard, describe as describeToken } from "./ludoBoard";
+import { H as DINO_H_LOGICAL, W as DINO_W_LOGICAL, drawRace, readTheme, type Snap, type Theme } from "./dinoRender";
+import { generateCourse, type Course } from "../shared/dino";
 
 const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io();
 
@@ -26,8 +28,11 @@ const st = {
   prevBoard: null as Board | null,
   prevPos: null as Record<Mark, number> | null, // snakes: where pawns were last render (for animation)
   prevRollKey: "",
+  dinoSnap: null as Snap | null, // dino race: latest server snapshot + arrival time
   prevTokens: null as Record<Mark, number[]> | null, // ludo: token positions at last render (for animation)
   game: "tictactoe" as GameType, // host's choice on the home screen
+  peek: null as { code: string; game: GameType; hostName: string; full: boolean } | null, // the room the typed code points at
+  joinGame: null as GameType | null, // game of the room we've asked to join
   lastAnnounce: "",
   busy: false,
 };
@@ -44,7 +49,7 @@ function setNotice(text: string | null, kind: "error" | "info" = "error") {
 
 function goHome(message?: string, kind: "error" | "info" = "info") {
   clearSession();
-  st.view = null; st.joining = false; st.prevBoard = null; st.prevPos = null; st.prevTokens = null; st.prevRollKey = ""; st.hideResult = false; st.qr = "";
+  st.view = null; st.joining = false; st.peek = null; st.joinGame = null; st.codeInput = ""; st.prevBoard = null; st.prevPos = null; st.prevTokens = null; st.dinoSnap = null; st.prevRollKey = ""; st.hideResult = false; st.qr = "";
   setNotice(message ?? null, kind);
   history.replaceState(null, "", "/");
   render();
@@ -62,12 +67,16 @@ socket.on("connect", () => {
   } else if (st.joining) {
     st.joining = false; // a pending request does not survive a dropped connection
     setNotice("Connection lost while waiting. Please try joining again.");
+  } else {
+    maybePeek(); // arrived via a /join/CODE link or QR: show the host's game right away
   }
   render();
 });
 socket.on("disconnect", () => { st.connected = false; render(); });
 
 socket.on("game:state", (v) => applyView(v));
+// Real-time dino snapshots only update data: the canvas loop draws them (no DOM re-render, no focus loss).
+socket.on("dino:tick", (view) => { st.dinoSnap = { view, at: performance.now() }; });
 socket.on("join:outcome", (o) => {
   st.joining = false;
   if (o.status === "accepted") {
@@ -91,6 +100,7 @@ function applyView(v: RoomView, joinUrl?: string) {
   render();
   st.prevBoard = v.board.slice();
   st.prevPos = v.snl ? { ...v.snl.pos } : null;
+  if (v.dino) st.dinoSnap = { view: v.dino, at: performance.now() };
   st.prevTokens = v.ludo ? { X: v.ludo.tokens.X.slice(), O: v.ludo.tokens.O.slice() } : null;
   st.prevRollKey = rollKey(v);
 }
@@ -113,12 +123,36 @@ function createGame() {
   });
 }
 
+/** Ask the server which game a fully-typed code belongs to, so this screen can show (and lock to) the host's game. */
+let peekSeq = 0;
+function maybePeek() {
+  const code = st.codeInput.trim();
+  if (code.length !== 6) {
+    if (st.peek) { st.peek = null; render(); }
+    return;
+  }
+  if (st.peek?.code === code || !st.connected || st.view || st.joining) return;
+  const seq = ++peekSeq;
+  socket.emit("room:peek", { code }, (r) => {
+    if (seq !== peekSeq || st.view || st.joining) return; // stale answer: the code was edited meanwhile
+    if (r.ok) {
+      st.peek = { code, game: r.game, hostName: r.hostName, full: r.full };
+      setNotice(r.full ? "That game already has two players." : null);
+    } else {
+      st.peek = null;
+      setNotice(r.message);
+    }
+    render();
+  });
+}
+
 function joinGame() {
   const code = st.codeInput.trim();
   if (code.length < 6) { setNotice("Enter the 6-character game code."); return render(); }
   socket.emit("room:join", { code, name: st.name }, (r) => {
     if (!r.ok) { setNotice(r.message); return render(); }
     setNotice(null);
+    st.joinGame = r.game;
     st.joining = true;
     render();
   });
@@ -148,6 +182,7 @@ function statusText(v: RoomView): string {
   if (v.winner === "draw") return "It's a draw.";
   if (v.winner) return v.winner === v.you.mark ? "You win!" : "You lose.";
   if (v.gameType === "snakes") return v.turn === v.you.mark ? "Your turn — roll the dice" : "Opponent's turn";
+  if (v.gameType === "dino") return v.dino?.phase === "countdown" ? "Get ready…" : "Race! Jump and duck";
   if (v.gameType === "ludo")
     return v.turn !== v.you.mark ? "Opponent's turn" : v.ludo?.phase === "move" ? "Your turn — pick a token" : "Your turn — roll the dice";
   return v.turn === v.you.mark ? `Your turn (${v.you.mark})` : "Opponent's turn";
@@ -165,10 +200,16 @@ function render() {
   // Keep keyboard focus on the same board cell / input across re-renders.
   const active = document.activeElement as HTMLElement | null;
   const focusKey = active?.dataset?.focus;
+  const caret = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null;
 
   app.replaceChildren(...screen());
 
-  if (focusKey) (app.querySelector(`[data-focus="${focusKey}"]`) as HTMLElement | null)?.focus();
+  const again = focusKey ? (app.querySelector(`[data-focus="${focusKey}"]`) as HTMLElement | null) : null;
+  if (again && !(again as HTMLButtonElement).disabled) {
+    again.focus();
+    // a re-created input would otherwise put the caret at the start
+    if (caret && again instanceof HTMLInputElement) again.setSelectionRange(caret[0], caret[1]);
+  }
 }
 
 function screen(): Node[] {
@@ -199,6 +240,8 @@ function homeScreen() {
       const el = e.target as HTMLInputElement;
       el.value = el.value.toUpperCase();
       st.codeInput = el.value;
+      if (st.notice) { setNotice(null); render(); } // clear stale "not found" while typing
+      maybePeek();
     },
     onKeydown: (e: Event) => { if ((e as KeyboardEvent).key === "Enter") joinGame(); },
   });
@@ -211,23 +254,29 @@ function homeScreen() {
     h("button", { class: "primary", onClick: createGame }, "Create Game"),
     h("div", { class: "divider" }, "or join a game"),
     h("label", {}, "Game code", codeInput),
-    h("button", { onClick: joinGame }, "Join"),
+    st.peek && !st.peek.full
+      ? h("p", { class: "peek-banner", role: "status" }, `${GAME_ICONS[st.peek.game]} ${GAME_NAMES[st.peek.game]} — hosted by ${st.peek.hostName}`)
+      : null,
+    h("button", { onClick: joinGame }, st.peek && !st.peek.full ? `Join ${GAME_NAMES[st.peek.game]}` : "Join"),
     !st.connected && h("p", { class: "muted small" }, "Connecting to server…"),
   );
 }
 
-const GAME_NAMES: Record<GameType, string> = { tictactoe: "Tic-Tac-Toe", snakes: "Snakes & Ladders", ludo: "Ludo" };
-const GAME_ICONS: Record<GameType, string> = { tictactoe: "❌⭕", snakes: "🐍🪜", ludo: "🎲🏠" };
+const GAME_NAMES: Record<GameType, string> = { tictactoe: "Tic-Tac-Toe", snakes: "Snakes & Ladders", ludo: "Ludo", dino: "Dino Race" };
+const GAME_ICONS: Record<GameType, string> = { tictactoe: "❌⭕", snakes: "🐍🪜", ludo: "🎲🏠", dino: "🦖💨" };
 
 function gamePicker() {
+  // Once a full code is typed (or arrived via a join link) the host's game is shown and locked.
+  const locked = st.peek && !st.peek.full ? st.peek : null;
+  const selected = locked ? locked.game : st.game;
   const opts = (Object.keys(GAME_NAMES) as GameType[]).map((g) =>
     h("button", {
-      type: "button", role: "radio", class: `seg ${st.game === g ? "selected" : ""}`, "aria-checked": st.game === g,
-      "data-focus": `game-${g}`,
+      type: "button", role: "radio", class: `seg ${selected === g ? "selected" : ""}`, "aria-checked": selected === g,
+      disabled: !!locked, "data-focus": `game-${g}`,
       onClick: () => { st.game = g; render(); },
     }, h("span", { class: "seg-icon", "aria-hidden": "true" }, GAME_ICONS[g]), GAME_NAMES[g]));
   return h("div", { class: "picker" },
-    h("span", { class: "picker-label", id: "pick" }, "Choose a game to host"),
+    h("span", { class: "picker-label", id: "pick" }, locked ? `Game chosen by ${locked.hostName} (the host)` : "Choose a game to host"),
     h("div", { class: "seg-group", role: "radiogroup", "aria-labelledby": "pick" }, ...opts));
 }
 
@@ -235,6 +284,7 @@ function joiningScreen() {
   return h("section", { class: "card", "aria-live": "polite" },
     h("div", { class: "spinner", "aria-hidden": "true" }),
     h("h2", {}, "Waiting for the host…"),
+    st.joinGame ? h("p", { class: "peek-banner" }, `${GAME_ICONS[st.joinGame]} ${GAME_NAMES[st.joinGame]}`) : null,
     h("p", { class: "muted" }, `Asked to join ${st.codeInput}. The host needs to accept (up to 60 seconds).`),
     h("button", { onClick: cancelJoin }, "Cancel"),
   );
@@ -288,9 +338,10 @@ function gameScreen(v: RoomView) {
   const oppMark: Mark = v.you.mark === "X" ? "O" : "X";
   const snakes = v.gameType === "snakes";
   const ludo = v.gameType === "ludo";
-  const glyph = (m: Mark) => (snakes || ludo ? "●" : m); // pawns are coloured dots in snakes & ladders
+  const dino = v.gameType === "dino";
+  const glyph = (m: Mark) => (snakes || ludo || dino ? "●" : m); // pawns are coloured dots in snakes & ladders
 
-  return h("section", { class: "card game", "aria-label": GAME_NAMES[v.gameType] },
+  return h("section", { class: `card game ${dino ? "wide" : ""}`, "aria-label": GAME_NAMES[v.gameType] },
     h("div", { class: "status" },
       h("span", { id: "status-text" }, statusText(v),
         oppDown && v.opponent?.graceEndsAt ? h("span", { id: "grace", class: "small muted" }, ` (${secondsLeft(v.opponent.graceEndsAt)}s)`) : null),
@@ -303,7 +354,9 @@ function gameScreen(v: RoomView) {
     ),
     snakes
       ? snakesBoard(v)
-      : ludo
+      : dino
+        ? dinoStage(v)
+        : ludo
         ? ludoBoard(v, st.prevTokens, v.turn === v.you.mark && v.ludo!.phase === "move" ? pickToken : null)
         : h("div", { class: "board-wrap" },
             h("div", { class: "board", role: "group", "aria-label": "Tic-tac-toe board" }, ...cells),
@@ -420,6 +473,113 @@ function dicePanel(v: RoomView) {
     ),
   );
 }
+
+// ---------- Dino Race ----------
+let theme: Theme | null = null;
+let course: { seed: number; list: Course } | null = null;
+
+function dinoStage(v: RoomView) {
+  const canvas = h("canvas", { id: "dino-canvas", class: "dino-canvas", role: "img", "aria-label": "Dino race: two runners side by side. Jump over cacti and pits, duck under beams and mid-height birds, grab item boxes, first to the finish line wins." });
+  canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); sendJump(); }); // tap the track to jump
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  const active = v.status === "playing";
+  const noMenu = (e: Event) => e.preventDefault();
+  const fsSupported = !!document.documentElement.requestFullscreen;
+  return h("div", { class: "dino-stage" },
+    h("p", { class: "rotate-hint" }, "📱 Turn your phone sideways (or tap Fullscreen) for a much bigger track."),
+    h("div", { class: "dino-wrap" }, canvas),
+    h("div", { class: "dino-controls" },
+      h("button", {
+        class: "dino-btn duck", disabled: !active, onContextmenu: noMenu,
+        onPointerdown: (e: Event) => { e.preventDefault(); setDuck("pointer", true); },
+      }, "⬇ DUCK", h("small", {}, "hold")),
+      h("button", { class: "primary dino-btn jump", disabled: !active, onPointerdown: (e: Event) => { e.preventDefault(); sendJump(); }, onContextmenu: noMenu }, "⬆ JUMP"),
+      h("button", { id: "dino-item-btn", class: "dino-btn item", disabled: true, onPointerdown: (e: Event) => { e.preventDefault(); sendItem(); }, onContextmenu: noMenu }, "No item"),
+    ),
+    h("div", { class: "dino-meta" },
+      h("p", { class: "muted small dino-hint" },
+        "Jump (Space / ↑): cacti, pits, low birds. Duck (↓ hold): beams and mid-height birds. Mud slows you unless you jump over it. Grab ",
+        h("b", {}, "? boxes"), " (some are up high!) and press ", h("b", {}, "E"), " to use ⚡ Turbo or 💣 Sabotage."),
+      fsSupported ? h("button", { class: "fs-btn", onClick: toggleFullscreen }, "⛶ Fullscreen") : null,
+    ),
+  );
+}
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) { void document.exitFullscreen(); return; }
+  // Fullscreen the whole page (not the stage), so it survives the app's re-renders.
+  void document.documentElement.requestFullscreen().then(() => {
+    // Best effort: a landscape lock gives a much bigger track on phones (not supported everywhere).
+    (window.screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape").catch(() => {});
+  }).catch(() => {});
+}
+
+const dinoActive = () => st.view?.gameType === "dino" && st.view.status === "playing";
+let duckSources = { key: false, pointer: false };
+let duckSent = false;
+function sendJump() { if (dinoActive()) socket.emit("dino:jump"); }
+function sendItem() { if (dinoActive()) socket.emit("dino:item"); }
+function setDuck(src: "key" | "pointer", down: boolean) {
+  duckSources[src] = down;
+  const want = (duckSources.key || duckSources.pointer) && dinoActive();
+  if (want !== duckSent) { duckSent = want; socket.emit("dino:duck", { down: want }); }
+}
+
+const JUMP_KEYS = new Set(["Space", "ArrowUp", "KeyW"]);
+const ITEM_KEYS = new Set(["KeyE", "KeyF", "ShiftLeft", "ShiftRight", "Enter"]);
+const DUCK_KEYS = new Set(["ArrowDown", "KeyS"]);
+window.addEventListener("keydown", (e) => {
+  if (!dinoActive()) return;
+  if (JUMP_KEYS.has(e.code)) { e.preventDefault(); if (!e.repeat) sendJump(); }
+  else if (DUCK_KEYS.has(e.code)) { e.preventDefault(); if (!e.repeat) setDuck("key", true); }
+  else if (ITEM_KEYS.has(e.code)) { e.preventDefault(); if (!e.repeat) sendItem(); }
+});
+window.addEventListener("keyup", (e) => { if (DUCK_KEYS.has(e.code)) setDuck("key", false); });
+// A held duck button may be removed by a re-render before its pointerup: release on the window instead.
+const releasePointer = () => setDuck("pointer", false);
+window.addEventListener("pointerup", releasePointer);
+window.addEventListener("pointercancel", releasePointer);
+window.addEventListener("blur", () => { setDuck("key", false); setDuck("pointer", false); });
+
+/** The item button's label follows real-time snapshots (which don't trigger a DOM re-render). */
+function syncItemButton(item: "turbo" | "sabotage" | null) {
+  const btn = document.getElementById("dino-item-btn") as HTMLButtonElement | null;
+  if (!btn || btn.dataset.item === String(item)) return; // also true again after a re-render makes a fresh button
+  btn.dataset.item = String(item);
+  btn.disabled = !item;
+  btn.textContent = item === "turbo" ? "⚡ TURBO" : item === "sabotage" ? "💣 SABOTAGE" : "No item";
+  btn.classList.toggle("ready", !!item);
+}
+
+let frame = 0;
+function dinoLoop(now: number) {
+  requestAnimationFrame(dinoLoop);
+  const v = st.view;
+  const canvas = document.getElementById("dino-canvas") as HTMLCanvasElement | null;
+  if (!canvas || !v || v.gameType !== "dino" || !st.dinoSnap) return;
+
+  // Crisp on high-DPI screens: backing store = CSS size x devicePixelRatio
+  const cssW = canvas.clientWidth;
+  if (!cssW) return;
+  const dpr = window.devicePixelRatio || 1;
+  const px = Math.round(cssW * dpr);
+  if (canvas.width !== px) { canvas.width = px; canvas.height = Math.round((px * DINO_H_LOGICAL) / DINO_W_LOGICAL); }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(canvas.width / DINO_W_LOGICAL, 0, 0, canvas.width / DINO_W_LOGICAL, 0, 0);
+
+  if (!theme || frame++ % 60 === 0) theme = readTheme(); // follows light/dark mode changes
+  const seed = st.dinoSnap.view.seed;
+  if (!course || course.seed !== seed) course = { seed, list: generateCourse(seed) };
+  syncItemButton(st.dinoSnap.view.players[v.you.mark].item);
+
+  const names: Record<Mark, string> = v.you.mark === "X"
+    ? { X: v.you.name, O: v.opponent?.name ?? "Opponent" }
+    : { O: v.you.name, X: v.opponent?.name ?? "Opponent" };
+  drawRace(ctx, st.dinoSnap, v.you.mark, names, course.list, theme, now);
+}
+requestAnimationFrame(dinoLoop);
 
 // ---------- Ludo panel ----------
 function ludoText(v: RoomView): string {

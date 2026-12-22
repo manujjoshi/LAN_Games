@@ -19,6 +19,7 @@ beforeAll(async () => {
 afterAll(async () => {
   clients.forEach((c) => c.disconnect());
   clearInterval(server.sweepTimer);
+  clearInterval(server.tickTimer);
   await server.io.close();
 });
 
@@ -156,6 +157,54 @@ describe("full game over real sockets", () => {
     expect(v.ludo!.lastEvent!.die).toBeGreaterThanOrEqual(1);
     expect(v.ludo!.lastEvent!.die).toBeLessThanOrEqual(6);
     expect(v.ludo!.lastEvent!.mark).toBe("X");
+  });
+
+  it("dino race: live countdown, ~30 Hz ticks, inputs move the right runner", { timeout: 15_000 }, async () => {
+    const host = await client();
+    const guest = await client();
+    const created: any = await emit((cb) => host.emit("room:create", { name: "H", game: "dino" }, cb));
+    await emit((cb) => guest.emit("room:join", { code: created.code, name: "G" }, cb));
+    const outcome = next(guest, "join:outcome");
+    host.emit("join:decide", { accept: true });
+    const o: any = await outcome;
+    expect(o.view.dino.phase).toBe("countdown");
+
+    // Wait for the countdown to finish (server sends a full state when the race starts).
+    const started = new Promise<RoomView>((res) => host.on("game:state", (v) => v.dino?.phase === "running" && res(v)));
+    const ticks: number[] = [];
+    host.on("dino:tick", () => ticks.push(Date.now()));
+    await started;
+
+    // Measure the tick rate over ~1 s of racing, jumping as the guest, ducking as the host.
+    ticks.length = 0;
+    guest.emit("dino:jump");
+    host.emit("dino:duck", { down: true });
+    let maxGuestY = 0, hostDuck = false, lastX = 0;
+    const onTick = (s: any) => { maxGuestY = Math.max(maxGuestY, s.players.O.y); hostDuck ||= s.players.X.duck; lastX = s.players.X.x; };
+    host.on("dino:tick", onTick);
+    await new Promise((r) => setTimeout(r, 1000));
+    host.off("dino:tick", onTick);
+
+    expect(ticks.length).toBeGreaterThan(20); // ~30/s (loose bound for slow CI machines)
+    expect(ticks.length).toBeLessThan(45);
+    expect(maxGuestY).toBeGreaterThan(50); // the guest jumped...
+    expect(hostDuck).toBe(true); // ...and the host's duck registered
+    expect(lastX).toBeGreaterThan(200); // everyone is moving
+  });
+
+  it("peek: a joiner can see the host's game from the code, and lookups are rate-limited", async () => {
+    const host = await client();
+    const created: any = await emit((cb) => host.emit("room:create", { name: "Hana", game: "dino" }, cb));
+    const joiner = await client();
+    expect(await emit<any>((cb) => joiner.emit("room:peek", { code: created.code.toLowerCase() }, cb))).toEqual({ ok: true, game: "dino", hostName: "Hana", full: false });
+    expect(await emit<any>((cb) => joiner.emit("room:peek", { code: "ZZZZZZ" }, cb))).toMatchObject({ ok: false, error: "ROOM_NOT_FOUND" });
+    const j: any = await emit((cb) => joiner.emit("room:join", { code: created.code, name: "G" }, cb));
+    expect(j).toMatchObject({ ok: true, game: "dino" });
+    // 12 lookups / 30 s per socket: hammering is cut off
+    const results: any[] = [];
+    for (let i = 0; i < 14; i++) results.push(await emit((cb) => joiner.emit("room:peek", { code: "ZZZZZZ" }, cb)));
+    expect(results.some((r) => r.error === "RATE_LIMITED")).toBe(true);
+    (joiner as any).emit("room:peek", null, () => {}); // garbage doesn't crash
   });
 
   it("garbage payloads do not crash the server", async () => {
