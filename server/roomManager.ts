@@ -7,6 +7,7 @@ import type { JoinOutcome } from "../shared/events";
 import { applyMove, newGame, type GameState } from "./game";
 import { applyRoll, newSnl, type SnlState } from "./snakes";
 import { dinoView, newDino, pressJump, setDuck, stepDino, useItem, type DinoState } from "./dino";
+import { aim as tankAim, fire as tankFire, move as tankMove, newTanks, pick as tankPick, tankLive, tankView, type TankState } from "./tanks";
 import { applyPick as ludoPick, applyRoll as ludoRoll, newLudo, type LudoState } from "./ludo";
 import { generateCode, generateToken, normalizeCode, sanitizeName } from "./helpers";
 
@@ -39,6 +40,7 @@ export interface Room {
   snl: SnlState; // snakes & ladders state
   ludo: LudoState; // ludo state
   dino: DinoState; // dino race state
+  tanks: TankState; // tank duel state
   firstMover: Mark;
   score: Score;
   rematchVotes: Set<"host" | "guest">;
@@ -49,6 +51,7 @@ export interface Room {
 export type Notice =
   | { type: "state"; code: string } // push fresh RoomView to every connected seat
   | { type: "tick"; code: string } // dino race: push a lightweight real-time snapshot
+  | { type: "live"; code: string } // tank duel: positions/aim while a player lines up a shot
   | { type: "outcome"; socketId: string; outcome: JoinOutcome }
   | { type: "gone"; socketId: string } // opponent left / timed out; room is closed
   | { type: "evict"; socketId: string }; // room closed for inactivity
@@ -94,7 +97,7 @@ export class RoomManager {
     const t = this.now();
     const room: Room = {
       code,
-      gameType: gameType === "snakes" || gameType === "ludo" || gameType === "dino" ? gameType : "tictactoe",
+      gameType: gameType === "snakes" || gameType === "ludo" || gameType === "dino" || gameType === "tanks" ? gameType : "tictactoe",
       status: "waiting",
       host: { token, name: sanitizeName(name, "Host"), mark: "X", socketId, disconnectedAt: null },
       guest: null,
@@ -103,6 +106,7 @@ export class RoomManager {
       snl: newSnl("X"),
       ludo: newLudo("X"),
       dino: newDino(this.makeSeed()),
+      tanks: newTanks(this.makeSeed(), "X"),
       firstMover: "X",
       score: { X: 0, O: 0, draws: 0 },
       rematchVotes: new Set(),
@@ -119,6 +123,16 @@ export class RoomManager {
     const room = code ? this.rooms.get(code) : undefined;
     if (!room) return fail("ROOM_NOT_FOUND", "No game found with that code.");
     return { ok: true, game: room.gameType, hostName: room.host.name, full: !!room.guest };
+  }
+
+  /** Rooms that are waiting for a second player (newest first), excluding the asking socket's own room. */
+  listOpen(socketId: string): Array<{ code: string; game: GameType; hostName: string; busy: boolean }> {
+    const own = this.bySocket.get(socketId)?.code;
+    return [...this.rooms.values()]
+      .filter((r) => r.status === "waiting" && !r.guest && r.code !== own)
+      .reverse()
+      .slice(0, 12)
+      .map((r) => ({ code: r.code, game: r.gameType, hostName: r.host.name, busy: !!r.pending }));
   }
 
   /** Guest asks to join. Host must still approve. */
@@ -295,6 +309,71 @@ export class RoomManager {
     return room && room.gameType === "dino" && room.status === "playing" ? room : undefined;
   }
 
+  // ---------- tank duel (turn based) ----------
+
+  /** Fire a weapon. The server simulates the whole shot; clients just replay it. */
+  tankFire(socketId: string, p: { weapon?: unknown; angle?: unknown; power?: unknown }): Ack {
+    const found = this.tankRoomOf(socketId);
+    if (!found) return fail("NOT_IN_ROOM", "You are not in a game.");
+    const { room, mark } = found;
+    if (room.status !== "playing") return fail(room.status === "finished" ? "GAME_OVER" : "GAME_NOT_STARTED", "The game is not in progress.");
+    if (!room.host.socketId || !room.guest?.socketId) return fail("INVALID_REQUEST", "Waiting for your opponent to reconnect.");
+    const res = tankFire(room.tanks, mark, p, this.now());
+    if (!res.ok) return res;
+    room.tanks = res.state;
+    if (res.state.winner) {
+      room.status = "finished";
+      if (res.state.winner === "draw") room.score.draws++;
+      else room.score[res.state.winner]++;
+    }
+    this.touch(room);
+    this.notify({ type: "state", code: room.code });
+    return { ok: true };
+  }
+
+  /** Draft a weapon during the shop phase. */
+  tankPick(socketId: string, weapon: unknown): Ack {
+    const found = this.tankRoomOf(socketId);
+    if (!found) return fail("NOT_IN_ROOM", "You are not in a game.");
+    const { room, mark } = found;
+    if (room.status !== "playing") return fail(room.status === "finished" ? "GAME_OVER" : "GAME_NOT_STARTED", "The game is not in progress.");
+    const res = tankPick(room.tanks, mark, weapon);
+    if (!res.ok) return res;
+    room.tanks = res.state;
+    this.touch(room);
+    this.notify({ type: "state", code: room.code });
+    return { ok: true };
+  }
+
+  /** Drive one step. Silently ignored when not allowed. */
+  tankMove(socketId: string, dir: unknown) {
+    const found = this.tankRoomOf(socketId);
+    if (found && found.room.status === "playing" && tankMove(found.room.tanks, found.mark, dir, this.now())) {
+      this.touch(found.room);
+      this.notify({ type: "live", code: found.room.code });
+    }
+  }
+
+  tankAim(socketId: string, angle: unknown, power: unknown) {
+    const found = this.tankRoomOf(socketId);
+    if (found && found.room.status === "playing" && tankAim(found.room.tanks, found.mark, angle, power, this.now())) {
+      this.touch(found.room);
+      this.notify({ type: "live", code: found.room.code });
+    }
+  }
+
+  tankSnapshot(code: string) {
+    const room = this.rooms.get(code);
+    return room && room.gameType === "tanks" ? tankLive(room.tanks) : null;
+  }
+
+  private tankRoomOf(socketId: string): { room: Room; mark: Mark } | undefined {
+    const loc = this.bySocket.get(socketId);
+    const room = loc && this.rooms.get(loc.code);
+    if (!loc || !room || room.gameType !== "tanks") return undefined;
+    return { room, mark: room[loc.role]!.mark };
+  }
+
   /** Both players must vote; the first mover alternates each rematch. */
   rematch(socketId: string): Ack {
     const loc = this.bySocket.get(socketId);
@@ -417,13 +496,16 @@ export class RoomManager {
     const snakes = room.gameType === "snakes";
     const ludo = room.gameType === "ludo";
     const dino = room.gameType === "dino";
+    const tanks = room.gameType === "tanks";
     const g = snakes
       ? { board: newGame().board, turn: room.snl.turn, winner: room.snl.winner as Mark | "draw" | null, winLine: null }
       : ludo
         ? { board: newGame().board, turn: room.ludo.turn, winner: room.ludo.winner as Mark | "draw" | null, winLine: null }
         : dino
           ? { board: newGame().board, turn: "X" as Mark, winner: room.dino.winner, winLine: null }
-          : room.game;
+          : tanks
+            ? { board: newGame().board, turn: room.tanks.phase === "draft" ? room.tanks.pickTurn : room.tanks.turn, winner: room.tanks.winner, winLine: null }
+            : room.game;
     return {
       code: room.code,
       gameType: room.gameType,
@@ -456,6 +538,7 @@ export class RoomManager {
           }
         : null,
       dino: dino ? dinoView(room.dino) : null,
+      tanks: tanks ? tankView(room.tanks) : null,
       pendingRequest:
         role === "host" && room.pending ? { name: room.pending.name, expiresAt: room.pending.expiresAt } : null,
     };
@@ -474,6 +557,7 @@ export class RoomManager {
     room.snl = newSnl(room.firstMover);
     room.ludo = newLudo(room.firstMover);
     room.dino = newDino(this.makeSeed()); // fresh course every race
+    room.tanks = newTanks(this.makeSeed(), room.firstMover); // fresh battlefield
     room.rematchVotes.clear();
     room.status = "playing";
   }

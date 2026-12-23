@@ -1,13 +1,15 @@
 // Client app. The server is authoritative: we only send intents (create, join,
 // move, ...) and render whatever RoomView the server pushes back.
 import { io, type Socket } from "socket.io-client";
-import type { ClientToServerEvents, ServerToClientEvents } from "../shared/events";
+import type { ClientToServerEvents, OpenRoom, ServerToClientEvents } from "../shared/events";
 import type { Board, GameType, Mark, RoomView } from "../shared/types";
 import { BOARD_SIZE, LADDERS, SNAKES, squareToGrid } from "../shared/snakes";
 import { announce, copyText, h, qrDataUrl, sv } from "./util";
 import { ludoBoard, describe as describeToken } from "./ludoBoard";
 import { H as DINO_H_LOGICAL, W as DINO_W_LOGICAL, drawRace, readTheme, type Snap, type Theme } from "./dinoRender";
 import { generateCourse, type Course } from "../shared/dino";
+import { MOVE_STEP, WEAPON_BY_ID } from "../shared/tanks";
+import { HEIGHT as TANK_H, WIDTH as TANK_W, applyLive, drawScene, isAnimating, newScene, stepScene, syncScene } from "./tanksRender";
 
 const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io();
 
@@ -30,8 +32,12 @@ const st = {
   prevRollKey: "",
   dinoSnap: null as Snap | null, // dino race: latest server snapshot + arrival time
   prevTokens: null as Record<Mark, number[]> | null, // ludo: token positions at last render (for animation)
+  scene: newScene(), // tank duel: what is on screen (terrain, shot replay, effects)
+  tankWeapon: null as string | null, // tank duel: weapon selected for my next shot
   game: "tictactoe" as GameType, // host's choice on the home screen
   peek: null as { code: string; game: GameType; hostName: string; full: boolean } | null, // the room the typed code points at
+  open: [] as OpenRoom[], // games waiting for a player (home screen)
+  openKey: "",
   joinGame: null as GameType | null, // game of the room we've asked to join
   lastAnnounce: "",
   busy: false,
@@ -49,7 +55,7 @@ function setNotice(text: string | null, kind: "error" | "info" = "error") {
 
 function goHome(message?: string, kind: "error" | "info" = "info") {
   clearSession();
-  st.view = null; st.joining = false; st.peek = null; st.joinGame = null; st.codeInput = ""; st.prevBoard = null; st.prevPos = null; st.prevTokens = null; st.dinoSnap = null; st.prevRollKey = ""; st.hideResult = false; st.qr = "";
+  st.view = null; st.joining = false; st.peek = null; st.joinGame = null; st.codeInput = ""; st.prevBoard = null; st.prevPos = null; st.prevTokens = null; st.dinoSnap = null; st.scene = newScene(); st.tankWeapon = null; st.prevRollKey = ""; st.hideResult = false; st.qr = "";
   setNotice(message ?? null, kind);
   history.replaceState(null, "", "/");
   render();
@@ -69,6 +75,7 @@ socket.on("connect", () => {
     setNotice("Connection lost while waiting. Please try joining again.");
   } else {
     maybePeek(); // arrived via a /join/CODE link or QR: show the host's game right away
+    refreshOpen();
   }
   render();
 });
@@ -77,6 +84,7 @@ socket.on("disconnect", () => { st.connected = false; render(); });
 socket.on("game:state", (v) => applyView(v));
 // Real-time dino snapshots only update data: the canvas loop draws them (no DOM re-render, no focus loss).
 socket.on("dino:tick", (view) => { st.dinoSnap = { view, at: performance.now() }; });
+socket.on("tank:live", (l) => { if (st.view) applyLive(st.scene, l, st.view.you.mark); syncAimUi(); });
 socket.on("join:outcome", (o) => {
   st.joining = false;
   if (o.status === "accepted") {
@@ -95,6 +103,8 @@ function applyView(v: RoomView, joinUrl?: string) {
   if (v.status !== "finished" || !wasFinished) st.hideResult = false;
   if (!st.qr && st.joinUrl && v.you.isHost) qrDataUrl(st.joinUrl).then((u) => { st.qr = u; render(); });
   announceChange(v);
+  firing = false;
+  if (v.tanks) syncScene(st.scene, v.tanks, v.you.mark, performance.now());
   st.view = v;
   setNotice(null);
   render();
@@ -121,6 +131,25 @@ function createGame() {
     saveSession({ code: r.code, token: r.token });
     applyView(r.view, r.joinUrl);
   });
+}
+
+/** The home screen shows the games waiting for a player, so ONE shared link is enough for everybody. */
+function refreshOpen() {
+  if (!st.connected || st.view || st.joining) return;
+  socket.emit("room:list", (r) => {
+    if (!r.ok || st.view || st.joining) return;
+    const key = JSON.stringify(r.rooms);
+    if (key === st.openKey) return;
+    st.openKey = key;
+    st.open = r.rooms;
+    render();
+  });
+}
+setInterval(refreshOpen, 3000);
+
+function joinOpen(code: string) {
+  st.codeInput = code;
+  joinGame();
 }
 
 /** Ask the server which game a fully-typed code belongs to, so this screen can show (and lock to) the host's game. */
@@ -183,6 +212,10 @@ function statusText(v: RoomView): string {
   if (v.winner) return v.winner === v.you.mark ? "You win!" : "You lose.";
   if (v.gameType === "snakes") return v.turn === v.you.mark ? "Your turn — roll the dice" : "Opponent's turn";
   if (v.gameType === "dino") return v.dino?.phase === "countdown" ? "Get ready…" : "Race! Jump and duck";
+  if (v.gameType === "tanks" && v.tanks?.phase === "draft")
+    return v.turn === v.you.mark ? `Your pick — choose a weapon (${v.tanks.picks[v.you.mark].length}/${v.tanks.picksEach})` : "Opponent is choosing a weapon…";
+  if (v.gameType === "tanks")
+    return isAnimating(st.scene) ? "Incoming!" : v.turn === v.you.mark ? "Your turn — aim and fire" : "Opponent is aiming…";
   if (v.gameType === "ludo")
     return v.turn !== v.you.mark ? "Opponent's turn" : v.ludo?.phase === "move" ? "Your turn — pick a token" : "Your turn — roll the dice";
   return v.turn === v.you.mark ? `Your turn (${v.you.mark})` : "Opponent's turn";
@@ -219,7 +252,7 @@ function screen(): Node[] {
   if (v.status === "waiting") nodes.push(waitingScreen(v));
   else nodes.push(gameScreen(v));
   if (v.pendingRequest) nodes.push(approvalOverlay(v));
-  if (v.status === "finished" && !st.hideResult) nodes.push(resultOverlay(v));
+  if (v.status === "finished" && !st.hideResult && !(v.tanks && isAnimating(st.scene))) nodes.push(resultOverlay(v));
   return nodes;
 }
 
@@ -250,9 +283,11 @@ function homeScreen() {
     h("p", { class: "muted" }, "Play a friend on the same Wi-Fi. No account needed."),
     noticeEl(),
     h("label", {}, "Your name (optional)", nameInput),
+    openGames(),
+    h("div", { class: "divider" }, "or host your own"),
     gamePicker(),
     h("button", { class: "primary", onClick: createGame }, "Create Game"),
-    h("div", { class: "divider" }, "or join a game"),
+    h("div", { class: "divider" }, "or join with a code"),
     h("label", {}, "Game code", codeInput),
     st.peek && !st.peek.full
       ? h("p", { class: "peek-banner", role: "status" }, `${GAME_ICONS[st.peek.game]} ${GAME_NAMES[st.peek.game]} — hosted by ${st.peek.hostName}`)
@@ -262,8 +297,8 @@ function homeScreen() {
   );
 }
 
-const GAME_NAMES: Record<GameType, string> = { tictactoe: "Tic-Tac-Toe", snakes: "Snakes & Ladders", ludo: "Ludo", dino: "Dino Race" };
-const GAME_ICONS: Record<GameType, string> = { tictactoe: "❌⭕", snakes: "🐍🪜", ludo: "🎲🏠", dino: "🦖💨" };
+const GAME_NAMES: Record<GameType, string> = { tictactoe: "Tic-Tac-Toe", snakes: "Snakes & Ladders", ludo: "Ludo", dino: "Dino Race", tanks: "Tank Duel" };
+const GAME_ICONS: Record<GameType, string> = { tictactoe: "❌⭕", snakes: "🐍🪜", ludo: "🎲🏠", dino: "🦖💨", tanks: "🎯💥" };
 
 function gamePicker() {
   // Once a full code is typed (or arrived via a join link) the host's game is shown and locked.
@@ -278,6 +313,18 @@ function gamePicker() {
   return h("div", { class: "picker" },
     h("span", { class: "picker-label", id: "pick" }, locked ? `Game chosen by ${locked.hostName} (the host)` : "Choose a game to host"),
     h("div", { class: "seg-group", role: "radiogroup", "aria-labelledby": "pick" }, ...opts));
+}
+
+function openGames() {
+  return h("div", { class: "open-games" },
+    h("div", { class: "picker-label" }, "Games waiting for a player"),
+    st.open.length
+      ? h("div", { class: "open-list" }, ...st.open.map((r) =>
+          h("button", { type: "button", class: "open-item", disabled: r.busy, "data-focus": `open-${r.code}`, onClick: () => joinOpen(r.code) },
+            h("span", { class: "seg-icon", "aria-hidden": "true" }, GAME_ICONS[r.game]),
+            h("span", { class: "open-name" }, h("b", {}, GAME_NAMES[r.game]), h("small", {}, `hosted by ${r.hostName}`)),
+            h("span", { class: "open-go" }, r.busy ? "busy…" : "Join ▸"))))
+      : h("p", { class: "muted small" }, "None yet. Create one below and it will show up here for your friend."));
 }
 
 function joiningScreen() {
@@ -300,9 +347,10 @@ function waitingScreen(v: RoomView) {
   return h("section", { class: "card", "aria-labelledby": "wt" },
     h("h2", { id: "wt" }, "Share this game"),
     h("p", { class: "muted" }, `${GAME_ICONS[v.gameType]} ${GAME_NAMES[v.gameType]}`),
-    h("div", { class: "code-big", "aria-label": `Game code ${v.code.split("").join(" ")}` }, v.code),
+    h("p", { class: "muted small" }, "Everyone uses the same link. Your friend opens it and taps your game in the list."),
     st.qr ? h("img", { class: "qr", src: st.qr, alt: `QR code for ${st.joinUrl}` }) : null,
     h("p", { class: "link-box" }, st.joinUrl),
+    h("p", { class: "muted small" }, "Or type this code: ", h("b", { class: "code-inline", "aria-label": `Game code ${v.code.split("").join(" ")}` }, v.code)),
     copyBtn,
     h("div", { class: "spinner", "aria-hidden": "true" }),
     h("p", { class: "muted" }, "Waiting for opponent…"),
@@ -339,9 +387,10 @@ function gameScreen(v: RoomView) {
   const snakes = v.gameType === "snakes";
   const ludo = v.gameType === "ludo";
   const dino = v.gameType === "dino";
-  const glyph = (m: Mark) => (snakes || ludo || dino ? "●" : m); // pawns are coloured dots in snakes & ladders
+  const tanks = v.gameType === "tanks";
+  const glyph = (m: Mark) => (snakes || ludo || dino || tanks ? "●" : m); // pawns are coloured dots in snakes & ladders
 
-  return h("section", { class: `card game ${dino ? "wide" : ""}`, "aria-label": GAME_NAMES[v.gameType] },
+  return h("section", { class: `card game ${dino || tanks ? "wide" : ""}`, "aria-label": GAME_NAMES[v.gameType] },
     h("div", { class: "status" },
       h("span", { id: "status-text" }, statusText(v),
         oppDown && v.opponent?.graceEndsAt ? h("span", { id: "grace", class: "small muted" }, ` (${secondsLeft(v.opponent.graceEndsAt)}s)`) : null),
@@ -356,6 +405,8 @@ function gameScreen(v: RoomView) {
       ? snakesBoard(v)
       : dino
         ? dinoStage(v)
+        : tanks
+        ? tanksStage(v)
         : ludo
         ? ludoBoard(v, st.prevTokens, v.turn === v.you.mark && v.ludo!.phase === "move" ? pickToken : null)
         : h("div", { class: "board-wrap" },
@@ -580,6 +631,280 @@ function dinoLoop(now: number) {
   drawRace(ctx, st.dinoSnap, v.you.mark, names, course.list, theme, now);
 }
 requestAnimationFrame(dinoLoop);
+
+// ---------- Tank Duel ----------
+const me = () => st.view!.you.mark;
+const tanksOn = () => st.view?.gameType === "tanks" && st.view.tanks;
+/** The local player may aim/drive/fire: it is their turn, no replay is running, the opponent is connected. */
+const tankReady = () => {
+  const v = st.view;
+  return !!v && !!v.tanks && v.tanks.phase === "battle" && v.status === "playing" && v.turn === v.you.mark && !isAnimating(st.scene) && !!v.opponent?.connected;
+};
+const unusedWeapons = (v: RoomView) => v.tanks!.picks[v.you.mark].filter((id) => !v.tanks!.used[v.you.mark].includes(id));
+function currentWeapon(v: RoomView): string | null {
+  const free = unusedWeapons(v);
+  if (!st.tankWeapon || !free.includes(st.tankWeapon)) st.tankWeapon = free[0] ?? null;
+  return st.tankWeapon;
+}
+
+let aimTimer: number | undefined;
+function sendAim() {
+  if (aimTimer !== undefined || !tankReady()) return;
+  aimTimer = window.setTimeout(() => {
+    aimTimer = undefined;
+    if (tankReady()) socket.emit("tank:aim", { angle: st.scene.angle[me()], power: st.scene.power[me()] });
+  }, 60);
+}
+function setAim(angle: number, power: number) {
+  if (!tankReady()) return;
+  const m = me();
+  st.scene.angle[m] = Math.min(180, Math.max(0, Math.round(angle)));
+  st.scene.power[m] = Math.min(100, Math.max(5, Math.round(power)));
+  syncAimUi();
+  sendAim();
+}
+function syncAimUi() {
+  const v = st.view;
+  if (!v?.tanks) return;
+  const m = v.you.mark;
+  const set = (id: string, val: number) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el && el.value !== String(val)) el.value = String(val);
+    const lab = document.getElementById(`${id}-val`);
+    if (lab) lab.textContent = String(val);
+  };
+  set("tank-angle", st.scene.angle[m]);
+  set("tank-power", st.scene.power[m]);
+  const bar = document.getElementById("tank-fuel-bar");
+  if (bar) bar.style.width = `${Math.max(0, Math.round((v.tanks.fuel / (MOVE_STEP * 20)) * 100))}%`;
+}
+function tankMove(dir: number) { if (tankReady()) socket.emit("tank:move", { dir }); }
+let firing = false; // one shot per turn even if Space and a button click both land
+function tankFire() {
+  const v = st.view;
+  if (!v || !tankReady() || firing) return;
+  const weapon = currentWeapon(v);
+  if (!weapon) return;
+  firing = true;
+  socket.emit("tank:fire", { weapon, angle: st.scene.angle[v.you.mark], power: st.scene.power[v.you.mark] }, (r) => {
+    if (!r.ok) { firing = false; setNotice(r.message); render(); }
+  });
+}
+
+let driveTimer: number | undefined;
+function driveStart(dir: number) {
+  driveStop();
+  tankMove(dir);
+  driveTimer = window.setInterval(() => tankMove(dir), 70);
+}
+function driveStop() { if (driveTimer !== undefined) { clearInterval(driveTimer); driveTimer = undefined; } }
+window.addEventListener("pointerup", driveStop);
+window.addEventListener("pointercancel", driveStop);
+window.addEventListener("blur", driveStop);
+
+const WEAPON_ICON: Record<string, string> = { shell: "🚀", fan: "🎆", mirv: "💥", roller: "🛞", leap: "🐸", digger: "⛏️" };
+const weaponIcon = (id: string) => { const w = WEAPON_BY_ID[id]; return w.kind === "dirt" ? "🟫" : WEAPON_ICON[w.b] ?? "💣"; };
+const TIER_NAME = ["", "Light", "Medium", "Heavy"];
+let arsenalOpen = false;
+
+function cycleWeapon(v: RoomView, dir: number) {
+  const free = unusedWeapons(v);
+  if (!free.length) return;
+  const i = Math.max(0, free.indexOf(currentWeapon(v) ?? ""));
+  st.tankWeapon = free[(i + dir + free.length) % free.length];
+  render();
+}
+
+/** A button that acts once on press, then repeats while held. */
+function holdBtn(label: string, cls: string, disabled: boolean, act: () => void, aria: string) {
+  return h("button", {
+    type: "button", class: `step ${cls}`, disabled, "aria-label": aria,
+    onContextmenu: (e: Event) => e.preventDefault(),
+    onPointerdown: (e: Event) => { e.preventDefault(); driveStop(); act(); driveTimer = window.setInterval(act, 90); },
+    onKeydown: (e: Event) => { const k = (e as KeyboardEvent).key; if (k === "Enter" || k === " ") { e.preventDefault(); act(); } },
+  }, label);
+}
+
+let draftSel: string | null = null;
+function pickWeapon(weapon: string) {
+  socket.emit("tank:pick", { weapon }, (r) => { if (!r.ok) { setNotice(r.message); render(); } });
+  draftSel = null;
+}
+
+/** Weapon shop: players alternate drafting weapons (10 each) before the battle starts. */
+function draftStage(v: RoomView) {
+  const T = v.tanks!;
+  const m = v.you.mark, opp: Mark = m === "X" ? "O" : "X";
+  const mine = v.turn === m && v.opponent?.connected !== false;
+  const taken = (id: string) => T.picks.X.includes(id) || T.picks.O.includes(id);
+  if (draftSel && taken(draftSel)) draftSel = null;
+  const sel = draftSel ? WEAPON_BY_ID[draftSel] : null;
+  const oppName = v.opponent?.name ?? "Opponent";
+
+  const card = (id: string) => {
+    const wp = WEAPON_BY_ID[id];
+    const by = T.picks[m].includes(id) ? "you" : T.picks[opp].includes(id) ? "opp" : "";
+    return h("button", {
+      type: "button", class: `scard t${wp.tier} ${id === draftSel ? "selected" : ""} ${by ? "taken " + by : ""}`,
+      disabled: !!by || !mine, "data-focus": `d-${id}`, "aria-pressed": id === draftSel,
+      onClick: () => { draftSel = id; render(); },
+    }, h("span", { class: "scard-ic", "aria-hidden": "true" }, weaponIcon(id)), h("b", {}, wp.name),
+       h("small", {}, by ? (by === "you" ? "yours" : "taken") : TIER_NAME[wp.tier]));
+  };
+  const list = (marks: Mark, title: string) =>
+    h("div", { class: `plist ${marks === m ? "mine" : "theirs"}` },
+      h("div", { class: "gauge-title" }, `${title} · ${T.picks[marks].length}/${T.picksEach}`),
+      h("ol", {}, ...Array.from({ length: T.picksEach }, (_, i) => {
+        const id = T.picks[marks][i];
+        return h("li", { class: id ? "filled" : "" }, id ? `${weaponIcon(id)} ${WEAPON_BY_ID[id].name}` : "—");
+      })));
+
+  return h("div", { class: "draft" },
+    h("div", { class: "draft-head" },
+      h("h2", {}, "Weapon shop"),
+      h("p", { class: mine ? "draft-turn mine" : "draft-turn" },
+        mine ? `Your pick! Choose ${T.picksEach - T.picks[m].length} more in total.` : `${oppName} is choosing…`)),
+    h("div", { class: "draft-body" },
+      list(m, "Your arsenal"),
+      h("div", { class: "draft-mid" },
+        h("div", { class: "sgrid", role: "group", "aria-label": "Weapons available" }, ...T.pool.map(card)),
+        h("div", { class: "sdetail" },
+          ...(sel
+            ? [h("span", { class: "wcard-ic", "aria-hidden": "true" }, weaponIcon(sel.id)),
+               h("div", {}, h("b", {}, sel.name), h("div", { class: "tier" }, `${TIER_NAME[sel.tier]} · blast ${sel.r}`), h("div", { class: "wcard-desc" }, sel.desc))]
+            : [h("span", { class: "muted" }, mine ? "Tap a weapon to see what it does." : "Browse the shop while you wait.")]),
+          h("div", { class: "sbtns" },
+            h("button", { class: "primary", disabled: !mine || !sel, "data-focus": "take", onClick: () => sel && pickWeapon(sel.id) }, sel ? `Take ${sel.name}` : "Take weapon"),
+            h("button", { disabled: !mine, title: "Deal ALL remaining weapons randomly to both players and start the battle", onClick: () => pickWeapon("random") }, "🎲 Random deal")))),
+      list(opp, `${oppName}'s arsenal`)),
+  );
+}
+
+function tanksStage(v: RoomView) {
+  if (v.tanks!.phase === "draft") return draftStage(v);
+  const T = v.tanks!;
+  const m = v.you.mark;
+  const ready = tankReady();
+  const weapon = currentWeapon(v);
+  const w = weapon ? WEAPON_BY_ID[weapon] : null;
+  const free = unusedWeapons(v);
+  const canvas = h("canvas", {
+    id: "tank-canvas", class: "tank-canvas", role: "img",
+    "aria-label": "Tank Duel battlefield: two tanks on hills. Aim the barrel, set the power, pick a weapon and fire to score points.",
+  });
+  const A = () => st.scene.angle[m], P = () => st.scene.power[m];
+  const fuelPct = Math.round((T.fuel / (MOVE_STEP * 20)) * 100);
+
+  const stepper = (id: string, title: string, unit: string, val: number, min: number, max: number, onSet: (n: number) => void, bigStep: number) =>
+    h("div", { class: "gauge" },
+      h("div", { class: "gauge-title" }, title),
+      h("div", { class: "gauge-row" },
+        holdBtn("−", "minus", !ready, () => onSet(-1), `${title} down`),
+        h("div", { class: "gauge-val" }, h("b", { id: `${id}-val` }, val), unit),
+        holdBtn("+", "plus", !ready, () => onSet(1), `${title} up`)),
+      h("input", {
+        id, type: "range", min, max, step: 1, value: val, disabled: !ready, "data-focus": id, "aria-label": title,
+        onInput: (e: Event) => { const n = Number((e.target as HTMLInputElement).value); onSet(n - (id === "tank-angle" ? A() : P())); },
+      }),
+      h("div", { class: "gauge-ends" }, h("span", {}, String(min)), h("span", {}, String(max))),
+      h("span", { class: "sr-only" }, `step ${bigStep}`));
+
+  const chips = T.picks[m].map((id) => {
+    const wp = WEAPON_BY_ID[id];
+    const used = T.used[m].includes(id);
+    return h("button", {
+      type: "button", class: `wchip t${wp.tier} ${id === weapon ? "selected" : ""}`, disabled: used || !ready,
+      "data-focus": `w-${id}`, "aria-pressed": id === weapon, title: wp.desc,
+      onClick: () => { st.tankWeapon = id; render(); },
+    }, h("span", { class: "wchip-ic", "aria-hidden": "true" }, weaponIcon(id)), wp.name, used ? h("small", {}, "used") : null);
+  });
+
+  return h("div", { class: "tank-stage" },
+    h("p", { class: "rotate-hint" }, "📱 Turn your phone sideways for a bigger battlefield."),
+    h("div", { class: "tank-wrap" }, canvas),
+    h("div", { class: `deck ${ready ? "live" : "idle"}` },
+      h("section", { class: "deck-panel aim", "aria-label": "Aim" },
+        stepper("tank-angle", "Angle", "°", A(), 0, 180, (d) => setAim(A() + d, P()), 5),
+        stepper("tank-power", "Power", "%", P(), 5, 100, (d) => setAim(A(), P() + d), 5)),
+      h("section", { class: "deck-panel weapon", "aria-label": "Weapon" },
+        h("div", { class: "gauge-title" }, `Weapon · ${free.length} of ${T.picksEach} left`),
+        h("div", { class: "wsel" },
+          h("button", { type: "button", class: "step", disabled: !ready || free.length < 2, "aria-label": "Previous weapon", onClick: () => cycleWeapon(v, -1) }, "◀"),
+          h("div", { class: `wcard ${w ? "t" + w.tier : ""}` },
+            ...(w
+              ? [h("span", { class: "wcard-ic", "aria-hidden": "true" }, weaponIcon(w.id)),
+                 h("b", { class: "wcard-name" }, w.name),
+                 h("span", { class: "tier" }, `${TIER_NAME[w.tier]} · blast ${w.r}`),
+                 h("span", { class: "wcard-desc" }, w.desc)]
+              : [h("b", {}, "All weapons used")])),
+          h("button", { type: "button", class: "step", disabled: !ready || free.length < 2, "aria-label": "Next weapon", onClick: () => cycleWeapon(v, 1) }, "▶")),
+        h("button", { type: "button", class: "linkish", "aria-expanded": arsenalOpen, onClick: () => { arsenalOpen = !arsenalOpen; render(); } },
+          arsenalOpen ? "Hide arsenal ▴" : "Show full arsenal ▾")),
+      h("section", { class: "deck-panel go", "aria-label": "Fire and drive" },
+        h("button", { class: "fire-btn", disabled: !ready || !weapon, "data-focus": "fire", onClick: tankFire },
+          h("span", { class: "fire-ic", "aria-hidden": "true" }, "🔥"), "FIRE", h("small", {}, ready ? "Space" : isAnimating(st.scene) ? "incoming…" : "wait for your turn")),
+        h("div", { class: "drive" },
+          holdBtn("◀", "drive-l", !ready, () => tankMove(-1), "Drive left"),
+          h("div", { class: "fuel", title: "Fuel left this turn" }, h("span", {}, "⛽"), h("div", { class: "fuel-bar" }, h("i", { id: "tank-fuel-bar", style: `width:${fuelPct}%` }))),
+          holdBtn("▶", "drive-r", !ready, () => tankMove(1), "Drive right")))),
+    arsenalOpen ? h("div", { class: "wlist", role: "group", "aria-label": "Your weapons (each can be used once)" }, ...chips) : null,
+    h("p", { class: "muted small tank-hint" },
+      "Keys: ← → angle · ↑ ↓ power (Shift = ×5) · A / D drive · [ ] weapon · Space fire. Points go to the player who was NOT hit, so mind your own tank!"),
+  );
+}
+
+window.addEventListener("keydown", (e) => {
+  if (!tanksOn() || !tankReady()) return;
+  const v = st.view!, m = v.you.mark;
+  const big = e.shiftKey ? 5 : 1;
+  const a = st.scene.angle[m], p = st.scene.power[m];
+  switch (e.code) {
+    case "ArrowLeft": e.preventDefault(); setAim(a + big, p); break; // 0° points right, 180° left
+    case "ArrowRight": e.preventDefault(); setAim(a - big, p); break;
+    case "ArrowUp": e.preventDefault(); setAim(a, p + big); break;
+    case "ArrowDown": e.preventDefault(); setAim(a, p - big); break;
+    case "KeyA": e.preventDefault(); tankMove(-1); break;
+    case "KeyD": e.preventDefault(); tankMove(1); break;
+    case "BracketLeft": case "BracketRight": {
+      e.preventDefault();
+      cycleWeapon(v, e.code === "BracketRight" ? 1 : -1);
+      break;
+    }
+    case "Space": case "Enter":
+      if ((e.target as HTMLElement | null)?.tagName === "BUTTON" && e.code === "Enter") return; // let a focused button handle its own Enter
+      e.preventDefault(); if (!e.repeat) tankFire(); break;
+  }
+});
+
+let tankFrame = 0;
+let tankDpr = 0;
+function tanksLoop(now: number) {
+  requestAnimationFrame(tanksLoop);
+  const v = st.view;
+  if (!v?.tanks) return;
+  const done = stepScene(st.scene, now);
+  const canvas = document.getElementById("tank-canvas") as HTMLCanvasElement | null;
+  if (canvas) {
+    const cssW = canvas.clientWidth;
+    const dpr = window.devicePixelRatio || 1;
+    const px = Math.round(cssW * dpr);
+    if (cssW && (canvas.width !== px || tankDpr !== dpr)) { canvas.width = px; canvas.height = Math.round((px * TANK_H) / TANK_W); tankDpr = dpr; }
+    const ctx = canvas.getContext("2d");
+    if (ctx && canvas.width) {
+      ctx.setTransform(canvas.width / TANK_W, 0, 0, canvas.width / TANK_W, 0, 0);
+      const names: Record<Mark, string> = v.you.mark === "X"
+        ? { X: v.you.name, O: v.opponent?.name ?? "Opponent" }
+        : { O: v.you.name, X: v.opponent?.name ?? "Opponent" };
+      drawScene(ctx, st.scene, {
+        me: v.you.mark, turn: v.turn, names, myTurn: tankReady(),
+        shots: v.tanks.shots, rounds: v.tanks.rounds, over: v.status === "finished" && !isAnimating(st.scene),
+      }, now);
+    }
+  }
+  if (done) render(); // replay finished: unlock the controls / show the result
+  else if (tankFrame++ % 20 === 0) syncAimUi();
+}
+requestAnimationFrame(tanksLoop);
 
 // ---------- Ludo panel ----------
 function ludoText(v: RoomView): string {

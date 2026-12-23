@@ -40,7 +40,7 @@ describe("full game over real sockets", () => {
 
     const created: any = await emit((cb) => host.emit("room:create", { name: "Hana" }, cb));
     expect(created.ok).toBe(true);
-    expect(created.joinUrl).toBe(`http://192.168.1.23:3000/join/${created.code}`);
+    expect(created.joinUrl).toBe("http://192.168.1.23:3000"); // one shared link for every game
 
     // guest requests (lower-case code); host sees the prompt
     const prompt = next(host, "game:state");

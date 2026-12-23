@@ -24,7 +24,9 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
   const joinPerIp = new RateLimiter(20, 60_000); // survives reconnects (fresh socket ids)
   const createPerIp = new RateLimiter(20, 60_000);
   const peekPerSocket = new RateLimiter(12, 30_000); // lookups while typing a code; still far too slow to brute-force
+  const listPerSocket = new RateLimiter(30, 10_000); // the home screen refreshes the open-games list every few seconds
   const peekPerIp = new RateLimiter(40, 60_000);
+  const tankInputPerSocket = new RateLimiter(60, 1_000); // driving + aim updates
   const inputPerSocket = new RateLimiter(40, 1_000); // dino inputs: generous for button mashing, blocks floods
 
   const deliver = (n: Notice) => {
@@ -38,6 +40,11 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
       case "tick": {
         const snap = mgr.dinoSnapshot(n.code);
         if (snap) for (const { socketId } of mgr.seatsOf(n.code)) io.to(socketId).volatile.emit("dino:tick", snap);
+        break;
+      }
+      case "live": {
+        const live = mgr.tankSnapshot(n.code);
+        if (live) for (const { socketId } of mgr.seatsOf(n.code)) io.to(socketId).volatile.emit("tank:live", live);
         break;
       }
       case "outcome":
@@ -59,7 +66,7 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
       if (!createPerIp.allow(ip)) return ack(limited);
       const { code, token } = mgr.createRoom(socket.id, p?.name, p?.game);
       const room = mgr.getRoom(code)!;
-      ack({ ok: true, code, token, joinUrl: `${baseUrl()}/join/${code}`, view: mgr.viewFor(room, "host") });
+      ack({ ok: true, code, token, joinUrl: baseUrl(), view: mgr.viewFor(room, "host") });
     });
 
     socket.on("room:join", (p, ack) => {
@@ -77,12 +84,18 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
       ack(mgr.peek(p.code));
     });
 
+    socket.on("room:list", (ack) => {
+      if (typeof ack !== "function") return;
+      if (!listPerSocket.allow(socket.id)) return ack(limited);
+      ack({ ok: true, rooms: mgr.listOpen(socket.id) });
+    });
+
     socket.on("room:resume", (p, ack) => {
       if (typeof ack !== "function") return;
       if (!p || typeof p !== "object") return ack(bad);
       if (!joinPerSocket.allow(socket.id) || !joinPerIp.allow(ip)) return ack(limited);
       const r = mgr.resume(socket.id, p.code, p.token);
-      ack(r.ok ? { ok: true, view: r.view, joinUrl: `${baseUrl()}/join/${r.view.code}` } : r);
+      ack(r.ok ? { ok: true, view: r.view, joinUrl: baseUrl() } : r);
     });
 
     socket.on("room:leave", () => mgr.leave(socket.id));
@@ -119,6 +132,24 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
       if (p && typeof p.down === "boolean" && inputPerSocket.allow(socket.id)) mgr.dinoDuck(socket.id, p.down);
     });
 
+    socket.on("tank:fire", (p, ack) => {
+      const r = p && typeof p === "object" && tankInputPerSocket.allow(socket.id) ? mgr.tankFire(socket.id, p) : bad;
+      if (typeof ack === "function") ack(r);
+    });
+
+    socket.on("tank:pick", (p, ack) => {
+      const r = p && typeof p === "object" && tankInputPerSocket.allow(socket.id) ? mgr.tankPick(socket.id, p.weapon) : bad;
+      if (typeof ack === "function") ack(r);
+    });
+
+    socket.on("tank:move", (p) => {
+      if (p && typeof p === "object" && tankInputPerSocket.allow(socket.id)) mgr.tankMove(socket.id, p.dir);
+    });
+
+    socket.on("tank:aim", (p) => {
+      if (p && typeof p === "object" && tankInputPerSocket.allow(socket.id)) mgr.tankAim(socket.id, p.angle, p.power);
+    });
+
     socket.on("game:rematch", (ack) => {
       const r = mgr.rematch(socket.id);
       if (typeof ack === "function") ack(r);
@@ -127,7 +158,9 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
     socket.on("disconnect", () => {
       joinPerSocket.forget(socket.id);
       peekPerSocket.forget(socket.id);
+      listPerSocket.forget(socket.id);
       inputPerSocket.forget(socket.id);
+      tankInputPerSocket.forget(socket.id);
       mgr.disconnect(socket.id);
     });
   });
@@ -147,6 +180,7 @@ export function attachHandlers(io: IoServer, baseUrl: () => string): Wiring {
     joinPerIp.prune();
     peekPerSocket.prune();
     peekPerIp.prune();
+    listPerSocket.prune();
     createPerIp.prune();
   }, 2_000);
   sweepTimer.unref();

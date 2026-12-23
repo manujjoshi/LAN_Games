@@ -524,3 +524,16 @@ describe("peek: joiner learns the host's game from the code", () => {
     expect(m.requestJoin("G", code, "G")).toEqual({ ok: true, code, game: "ludo" });
   });
 });
+
+describe("open games list (one shared link)", () => {
+  it("lists rooms waiting for a player, newest first, without the asker's own room or full rooms", () => {
+    const a = m.createRoom("H1", "Ann", "snakes").code;
+    const b = m.createRoom("H2", "Ben", "tanks").code;
+    expect(m.listOpen("G").map((r) => [r.code, r.game, r.hostName, r.busy])).toEqual([[b, "tanks", "Ben", false], [a, "snakes", "Ann", false]]);
+    expect(m.listOpen("H2").map((r) => r.code)).toEqual([a]);
+    m.requestJoin("G", a, "Gus");
+    expect(m.listOpen("X").find((r) => r.code === a)?.busy).toBe(true);
+    m.decide("H1", true);
+    expect(m.listOpen("X").map((r) => r.code)).toEqual([b]); // started games disappear
+  });
+});

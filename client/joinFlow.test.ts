@@ -46,7 +46,7 @@ describe("joiner's screen follows the host's game", () => {
     expect(selected).toHaveLength(1);
     expect(selected[0].textContent).toContain("Dino Race");
     expect(allLocked()).toBe(true);
-    expect($(".picker-label")!.textContent).toContain("Hana");
+    expect($(".picker .picker-label")!.textContent).toContain("Hana");
     expect($(".peek-banner")!.textContent).toContain("Dino Race");
     expect($$("button").some((b) => b.textContent === "Join Dino Race")).toBe(true);
 

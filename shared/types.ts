@@ -1,11 +1,12 @@
 // Types shared by server and client.
+import type { TankView } from "./tanks";
 
 export type Mark = "X" | "O";
 export type Cell = Mark | null;
 /** 9 cells, row-major: index = row * 3 + col */
 export type Board = Cell[];
 
-export type GameType = "tictactoe" | "snakes" | "ludo" | "dino";
+export type GameType = "tictactoe" | "snakes" | "ludo" | "dino" | "tanks";
 
 export type RoomStatus = "waiting" | "playing" | "finished";
 
@@ -102,6 +103,8 @@ export interface RoomView {
   ludo: LudoView | null;
   /** Dino Race state; null for other games. */
   dino: DinoView | null;
+  /** Tank Duel state; null for other games. */
+  tanks: TankView | null;
   /** Only present for the host while a join request is waiting for a decision */
   pendingRequest: PendingRequestView | null;
 }

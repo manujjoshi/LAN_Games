@@ -86,6 +86,18 @@ You can see which item the other player is holding. If someone disconnects mid-r
 
 **Under the hood:** the server simulates the race at ~30 ticks/s and streams snapshots; clients draw at 60 fps with smoothing. Inputs are only "jump pressed", "duck held" and "use item". A bot test checks that **every generated course can be finished without a crash** (seeds 1-40). Constants and course generation: `shared/dino.ts`; physics and items: `server/dino.ts`; drawing: `client/dinoRender.ts`.
 
+### Tank Duel rules
+
+An original turn-based artillery game for two (inspired by the classic "artillery" genre, not a copy of any particular title).
+
+- Each player gets the **same ten weapons** (3 light, 4 medium, 3 heavy, dealt randomly per match) and may fire each **once**. Ten shots each, then the higher score wins.
+- On your turn: set the **angle** and **power**, optionally **drive** a little (limited fuel), pick a weapon and **fire**. Keys: `←` `→` angle, `↑` `↓` power (hold Shift for bigger steps), `A` / `D` drive, `[` `]` change weapon, `Space` fire. On a phone use the sliders and buttons.
+- Points are scored by blast damage: the closer to the enemy tank, the more points. **Points go to the player who was NOT hit**, so a shot that lands on your own tank gifts your rival points.
+- Terrain is destructible: craters swallow ground, dirt weapons build it up, and tanks drop when the ground under them disappears.
+- Weapons: rockets and nukes, fans (double / triple shots), bursts that split at the top of their arc, rollers, bouncers, burrowers and a bunker buster, plus dirt weapons.
+
+**Under the hood:** the server simulates the whole shot (120 Hz physics) and sends a recording of every projectile path and blast; both clients replay it, applying the same crater code (`shared/tanks.ts`) so the terrain matches exactly. Rules: `server/tanks.ts`; drawing and replay: `client/tanksRender.ts`.
+
 ## Troubleshooting
 
 - **Firewall prompt (Windows / macOS):** the first run asks to allow Node.js on the network. Choose **Allow** (on Windows tick *Private networks*). If you dismissed it, allow `node` through *Windows Defender Firewall → Allowed apps* or *macOS System Settings → Network → Firewall → Options*.
@@ -130,6 +142,9 @@ Client → Server
 | `dino:jump` | – | Dino Race: jump pressed |
 | `dino:duck` | `{ down: boolean }` | Dino Race: duck held / released |
 | `dino:item` | – | Dino Race: use the held item (turbo / sabotage) |
+| `tank:fire` | `{ weapon, angle, power }` + ack | Tank Duel: fire an unused weapon (server simulates the shot) |
+| `tank:move` | `{ dir: -1 \| 1 }` | Tank Duel: drive one step (uses fuel) |
+| `tank:aim` | `{ angle, power }` | Tank Duel: show my aim to the opponent |
 | `game:rematch` | – | Both players must send it; first mover alternates |
 
 Server → Client
@@ -138,6 +153,7 @@ Server → Client
 |---|---|---|
 | `game:state` | `RoomView` | Full snapshot, pushed on every change (gameType, board, turn, winner, winLine, snakes pawn positions + last roll, ludo tokens / phase / legal moves / last event, dino snapshot, score, opponent connection + grace deadline, rematch votes, host-only `pendingRequest`) |
 | `join:outcome` | `{ status: "accepted", token, view }` \| `{ status: "declined" }` \| `{ status: "expired" }` | To the joining guest |
+| `tank:live` | `TankLive` | Tank Duel: tank positions, aim and fuel while someone lines up a shot |
 | `dino:tick` | `DinoView` | Dino Race: real-time snapshot ~30/s (positions, speed, stun, held item, turbo, dropped hazards, taken boxes); the course is rebuilt from `seed` on each client |
 | `opponent:gone` | – | Opponent left, didn't return within 30 s, or room expired |
 
